@@ -20,6 +20,7 @@ from backend.audio.transcription import (
 from backend.btw_handler import handle_btw
 from backend.config import ConfigurationError, load_settings
 from backend.ingestion.indexing import index_uploaded_document
+from backend.ingestion.validators import ValidationError, parse_url_list
 from backend.ingestion.pipeline import ingest_upload, make_asset_store
 from backend.paper_loader import (
     load_arxiv,
@@ -202,11 +203,20 @@ with st.sidebar:
         label_visibility="collapsed",
         placeholder="https://example.com/paper",
     )
+    # Results are kept across the rerun below so blocked URLs stay visible.
+    for level, text in st.session_state.pop("url_load_messages", []):
+        getattr(st, level)(text)
     if st.button("Load URLs", use_container_width=True, key="btn_load_urls"):
-        urls = [url.strip() for url in url_input.splitlines() if url.strip()]
-        if not urls:
-            st.warning("Enter at least one URL.")
+        try:
+            urls = parse_url_list(url_input, settings)
+        except ValidationError as exc:
+            st.error(str(exc))
+            urls = []
         else:
+            if not urls:
+                st.warning("Enter at least one URL.")
+        if urls:
+            messages: list[tuple[str, str]] = []
             with st.spinner("Loading web pages…"):
                 for url in urls:
                     try:
@@ -217,12 +227,15 @@ with st.sidebar:
                             docs[0].metadata.get("title", url) if docs else url,
                             "web",
                         )
-                        st.success(
-                            f"{'Loaded' if inserted else 'Already loaded'}: {url[:60]}"
-                        )
+                        verb = "Loaded" if inserted else "Already loaded"
+                        messages.append(("success", f"{verb}: {url[:60]}"))
+                    except ValidationError as exc:
+                        logger.warning("Blocked URL load: %s", exc)
+                        messages.append(("error", f"Blocked {url[:60]}: {exc}"))
                     except Exception:
                         logger.exception("Web page loading failed")
-                        st.error(f"Could not load {url[:60]}.")
+                        messages.append(("error", f"Could not load {url[:60]}."))
+            st.session_state.url_load_messages = messages
             st.rerun()
 
     st.markdown("**ArXiv Papers**")

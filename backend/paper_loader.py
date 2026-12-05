@@ -21,6 +21,8 @@ from langchain_community.document_loaders import (
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from backend.ingestion.validators import PublicUrlSession, validate_public_url
+
 _ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5}(?:v\d+)?)")
 
 CHUNK_SIZE = 1000
@@ -108,7 +110,14 @@ def load_markdown(file_path: str) -> list[Document]:
 
 
 def load_webpage(url: str) -> list[Document]:
-    docs = WebBaseLoader(url, requests_kwargs={"timeout": 30}).load()
+    # Validate before any network call; the session re-validates every
+    # redirect hop so a public page cannot bounce the fetch to an internal host.
+    validate_public_url(url)
+    session = PublicUrlSession()
+    session.headers["User-Agent"] = os.environ["USER_AGENT"]
+    docs = WebBaseLoader(
+        url, session=session, requests_kwargs={"timeout": 30}
+    ).load()
     title = (docs[0].metadata.get("title") or url) if docs else url
     return _contextual_chunks(docs, title)
 

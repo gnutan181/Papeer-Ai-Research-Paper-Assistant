@@ -24,6 +24,7 @@ dependencies = [
     "pypdf>=6.15.0",
     "python-dotenv>=1.2.2",
     "qdrant-client>=1.19.0",
+    "requests>=2.32,<3",
     "sentence-transformers>=5.7.0",
     "streamlit>=1.61.1",
     "tavily-python>=0.7.27",

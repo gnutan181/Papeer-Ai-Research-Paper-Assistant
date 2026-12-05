@@ -9,6 +9,8 @@ import socket
 from pathlib import Path
 from urllib.parse import urlparse
 
+import requests
+
 from backend.config import Settings
 
 PDF_MAGIC = b"%PDF-"
@@ -89,3 +91,35 @@ def validate_public_url(url: str) -> str:
         if not ip.is_global:
             raise ValidationError("Private, local, and metadata addresses are blocked.")
     return url
+
+
+def parse_url_list(text: str, settings: Settings) -> list[str]:
+    """Split one-URL-per-line input, drop duplicates and enforce the request cap."""
+    urls = list(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))
+    if len(urls) > settings.max_urls_per_request:
+        raise ValidationError(
+            f"You can load at most {settings.max_urls_per_request} URLs at a time."
+        )
+    return urls
+
+
+MAX_REDIRECTS = 5
+
+
+class PublicUrlSession(requests.Session):
+    """A requests session that refuses to contact non-public hosts.
+
+    ``send`` runs for the first request and again for every redirect hop, so a
+    public page cannot redirect the fetch to localhost or a metadata address.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_redirects = MAX_REDIRECTS
+        # Ignore proxy settings from the environment so the host that is
+        # validated is the host that is contacted.
+        self.trust_env = False
+
+    def send(self, request, **kwargs):
+        validate_public_url(request.url)
+        return super().send(request, **kwargs)
