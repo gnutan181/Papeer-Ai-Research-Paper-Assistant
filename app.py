@@ -360,9 +360,12 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 placeholder = st.empty()
                 answer = ""
                 try:
-                    for chunk in handle_btw(query):
-                        answer += chunk
-                        placeholder.markdown(answer + "▌")
+                    # With guardrails on, the answer arrives in one piece after
+                    # the output check, so show progress while it is generated.
+                    with st.spinner("Thinking…"):
+                        for chunk in handle_btw(query):
+                            answer += chunk
+                            placeholder.markdown(answer + "▌")
                     placeholder.markdown(answer)
                 except Exception:
                     logger.exception("Side-channel response failed")
