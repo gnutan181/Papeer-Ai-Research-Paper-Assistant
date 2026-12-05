@@ -47,6 +47,17 @@ DOCUMENT_TTL = timedelta(hours=24)
 logger = logging.getLogger(__name__)
 
 
+def point_id(session_id: str, element_id: str) -> str:
+    """Stable per-session point ID.
+
+    element_id is derived from the file's content, so two visitors uploading the
+    same file produce the same element_id. Scoping the point ID by session keeps
+    each visitor's copy separate instead of the second upload overwriting the
+    first; re-indexing within one session still upserts in place.
+    """
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{element_id}"))
+
+
 def session_filter(session_id: str) -> Filter:
     return Filter(
         must=[FieldCondition(key="session_id", match=MatchValue(value=session_id))]
@@ -137,7 +148,7 @@ class MultimodalStore:
             if vectors:
                 points.append(
                     PointStruct(
-                        id=str(uuid.uuid5(uuid.NAMESPACE_URL, element.element_id)),
+                        id=point_id(element.session_id, element.element_id),
                         vector=vectors,
                         payload={
                             **element.payload(),
