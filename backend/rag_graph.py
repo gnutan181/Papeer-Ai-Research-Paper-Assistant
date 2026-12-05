@@ -265,6 +265,32 @@ def retrieve_from_vectorstore(
     ]
 
 
+def _web_result_documents(results: list[dict]) -> list[Document]:
+    """Tavily results as Documents with the metadata keys citations read.
+
+    The Sources list and citation labels use document_title, source_url and
+    citation_label; storing Tavily's raw url/title keys showed "Source" with
+    no link.
+    """
+    docs = []
+    for result in results:
+        if not (result.get("content") and result.get("url")):
+            continue
+        title = str(result.get("title") or "").strip() or "Web result"
+        docs.append(
+            Document(
+                page_content=str(result["content"]),
+                metadata={
+                    "document_title": title,
+                    "source_url": result["url"],
+                    "source_type": "web",
+                    "citation_label": title,
+                },
+            )
+        )
+    return docs
+
+
 @tool(args_schema=WebSearchInput)
 def web_search(
     optimized_query: str,
@@ -277,13 +303,7 @@ def web_search(
     results = client.search(optimized_query, max_results=max_results)
     if not results.get("results"):
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
-    web_docs = [
-        Document(
-            page_content=r["content"],
-            metadata={"url": r["url"], "title": r.get("title", "Web Result")},
-        )
-        for r in results["results"]
-    ]
+    web_docs = _web_result_documents(results["results"])
     web_docs, guard_update = _screen_documents(web_docs)
     if not web_docs:
         return [
@@ -560,20 +580,7 @@ def web_fallback_node(state: RAGState) -> dict:
         .search(query, max_results=4)
         .get("results", [])
     )
-    docs = [
-        Document(
-            page_content=str(result.get("content", "")),
-            metadata={
-                "document_title": result.get("title", "Web result"),
-                "source_url": result.get("url"),
-                "source_type": "web",
-                "citation_label": result.get("title", "Web result"),
-            },
-        )
-        for result in results
-        if result.get("content") and result.get("url")
-    ]
-    docs, guard_update = _screen_documents(docs)
+    docs, guard_update = _screen_documents(_web_result_documents(results))
     return {
         "retrieved_docs": _merge_retrieved_docs([], docs),
         "web_fallback_attempted": True,
