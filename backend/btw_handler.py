@@ -2,7 +2,6 @@ from collections.abc import Generator
 
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
 from tavily import TavilyClient
 
 from backend.config import load_settings
@@ -12,10 +11,13 @@ from backend.guardrails import (
     guard_input,
     guard_output,
 )
+from backend.llm import make_llm
 from backend.models import BtwRouteDecision
 
 settings = load_settings()
-llm = ChatGroq(model=settings.groq_model, api_key=settings.groq_api_key)
+# Same construction as the main graph: request timeout, retries, and the
+# Portkey gateway when it is configured.
+llm = make_llm(settings)
 
 
 # Route → Should this question use web search?
