@@ -168,7 +168,10 @@ def _load_arxiv_by_id(arxiv_id: str) -> list[Document]:
         title = (docs[0].metadata.get("title") or "").strip() or _arxiv_api_lookup(
             arxiv_id
         )
-        return _contextual_chunks(docs, title)
+        chunks = _contextual_chunks(docs, title)
+        for chunk in chunks:
+            chunk.metadata["arxiv_id"] = arxiv_id
+        return chunks
     finally:
         if tmp_path:
             Path(tmp_path).unlink(missing_ok=True)
@@ -177,6 +180,18 @@ def _load_arxiv_by_id(arxiv_id: str) -> list[Document]:
 def load_arxiv(query: str) -> list[Document]:
     arxiv_id = _extract_arxiv_id(query) or _arxiv_search(query)
     return _load_arxiv_by_id(arxiv_id)
+
+
+def arxiv_document_key(docs: list[Document], query: str) -> bytes:
+    """Identity of a loaded arXiv paper, independent of how it was requested.
+
+    Loading "1706.03762", "1706.03762v7" or "Attention Is All You Need"
+    resolves to the same bare arXiv ID, so the paper is indexed once.
+    """
+    arxiv_id = docs[0].metadata.get("arxiv_id") if docs else None
+    if arxiv_id:
+        return f"arxiv:{arxiv_id}".encode()
+    return query.strip().lower().encode()
 
 
 def load_document(source: str) -> list[Document]:

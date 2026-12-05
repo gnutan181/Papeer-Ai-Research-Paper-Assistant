@@ -23,6 +23,7 @@ from backend.ingestion.indexing import index_uploaded_document
 from backend.ingestion.validators import ValidationError, parse_url_list
 from backend.ingestion.pipeline import ingest_upload, make_asset_store
 from backend.paper_loader import (
+    arxiv_document_key,
     load_arxiv,
     load_document,
     load_webpage,
@@ -264,7 +265,9 @@ with st.sidebar:
                     )
                     inserted = _add_documents(
                         docs,
-                        document_id_for_bytes(arxiv_query.strip().lower().encode()),
+                        document_id_for_bytes(
+                            arxiv_document_key(docs, arxiv_query)
+                        ),
                         title,
                         "pdf",
                     )
