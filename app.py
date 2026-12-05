@@ -40,7 +40,6 @@ from backend.vector_store import (
 )
 
 logger = logging.getLogger(__name__)
-MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 
 st.set_page_config(page_title="Papeer", page_icon="📚", layout="centered")
 
@@ -141,6 +140,8 @@ with st.sidebar:
     uploaded_files = st.file_uploader(
         "PDF, TXT, or Markdown",
         type=["pdf", "txt", "md", "markdown"],
+        # One source of truth: MAX_FILE_SIZE_MB, also enforced by validate_upload.
+        max_upload_size=settings.max_file_size_mb,
         accept_multiple_files=True,
         key="uploader",
         label_visibility="collapsed",
