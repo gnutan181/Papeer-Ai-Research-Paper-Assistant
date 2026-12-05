@@ -102,7 +102,7 @@ def test_citation_and_audio_presentation_helpers():
     label = citation_label(item)
     assert label == "paper.pdf, p. 2, Figure 3"
     cleaned, citations = validate_citations(
-        f"Supported [{label}] but not [made up].", [item]
+        f"Supported [{label}] but not [made up, p. 4].", [item]
     )
     assert "made up" not in cleaned and citations == [label]
     assert (

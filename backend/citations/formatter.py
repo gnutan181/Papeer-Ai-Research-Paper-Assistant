@@ -21,6 +21,17 @@ def citation_label(element: DocumentElement | dict) -> str:
 _SOURCE_ID = re.compile(r"S\d+")
 # A bracket followed by "(" is a markdown link, not a citation.
 _BRACKET = re.compile(r"\[([^\]]+)\](?!\()")
+# Only bracketed text shaped like a citation can be an invented citation:
+# source ids ("S3", "S1, S4"), page-style labels ("Title, p. 4") and
+# author-style references ("Smith et al., 2020"). Anything else, such as
+# intervals [0, 1], the paper's own reference numbers [12] or notes, is
+# ordinary content and is kept.
+_CITATION_SHAPED = re.compile(
+    r"^(?:S\d+(?:\s*[,;]\s*S\d+)*|.*,\s*p{1,2}\.\s*\d.*|.*\bet al\..*)$",
+    re.IGNORECASE,
+)
+# Fenced blocks and inline code are copied through untouched.
+_CODE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 
 
 def _accepted_labels(element: DocumentElement | dict) -> set[str]:
@@ -49,8 +60,14 @@ def validate_citations(
 
     def retain(match: re.Match[str]) -> str:
         label = match.group(1).strip()
+        start = match.start()
+        # x[i], f(x)[0], a[1][2]: indexing, never a citation.
+        if start > 0 and (match.string[start - 1].isalnum() or match.string[start - 1] in "_)]"):
+            return match.group(0)
         if label in allowed:
             seen.append(label)
+            return match.group(0)
+        if not _CITATION_SHAPED.match(label):
             return match.group(0)
         # Grouped source ids such as [S1, S3]: keep only the real ones.
         parts = [part.strip() for part in re.split(r"[,;]", label)]
@@ -58,6 +75,14 @@ def validate_citations(
             kept = [part for part in parts if part in allowed]
             seen.extend(kept)
             return f"[{', '.join(kept)}]" if kept else ""
+        # A citation-shaped label that matches no retrieved evidence is invented.
         return ""
 
-    return _BRACKET.sub(retain, answer), seen
+    pieces: list[str] = []
+    position = 0
+    for code in _CODE.finditer(answer):
+        pieces.append(_BRACKET.sub(retain, answer[position : code.start()]))
+        pieces.append(code.group(0))
+        position = code.end()
+    pieces.append(_BRACKET.sub(retain, answer[position:]))
+    return "".join(pieces), seen
