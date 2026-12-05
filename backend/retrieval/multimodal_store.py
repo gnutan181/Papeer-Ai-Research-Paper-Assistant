@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
+    DatetimeRange,
     Distance,
     FieldCondition,
     Filter,
+    FilterSelector,
+    IsEmptyCondition,
     MatchValue,
+    PayloadField,
     PayloadSchemaType,
     PointStruct,
     VectorParams,
@@ -35,6 +41,11 @@ from backend.retrieval.models import RetrievalHit
 TEXT_VECTOR_DIMENSION = 384
 VISUAL_VECTOR_DIMENSION = 768
 
+# Matches backend.vector_store.DOCUMENT_TTL, the retention promised in the UI.
+DOCUMENT_TTL = timedelta(hours=24)
+
+logger = logging.getLogger(__name__)
+
 
 def session_filter(session_id: str) -> Filter:
     return Filter(
@@ -51,6 +62,7 @@ class MultimodalStore:
                 url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=30
             ),
         )
+        self._retention_indexes_ready = False
 
     def ensure_collection(
         self, text_dim: int | None = None, visual_dim: int | None = None
@@ -71,6 +83,16 @@ class MultimodalStore:
             )
             for field in ("session_id", "document_id", "element_id", "parent_id"):
                 self.client.create_payload_index(name, field, PayloadSchemaType.KEYWORD)
+        self._ensure_retention_indexes()
+
+    def _ensure_retention_indexes(self) -> None:
+        """Indexes used by expiry and asset cleanup; also added to older collections."""
+        if self._retention_indexes_ready:
+            return
+        name = self.settings.multimodal_collection
+        self.client.create_payload_index(name, "expires_at", PayloadSchemaType.DATETIME)
+        self.client.create_payload_index(name, "image_key", PayloadSchemaType.KEYWORD)
+        self._retention_indexes_ready = True
 
     def index(
         self,
@@ -103,6 +125,8 @@ class MultimodalStore:
             len(texts[0]) if texts else None,
             len(next(iter(visual_map.values()))) if visual_map else None,
         )
+        # Same 24-hour retention as the text collection (vector_store.DOCUMENT_TTL).
+        expires_at = (datetime.now(UTC) + DOCUMENT_TTL).isoformat()
         points = []
         for element in elements:
             vectors = {}
@@ -119,6 +143,7 @@ class MultimodalStore:
                             **element.payload(),
                             "document_title": document_title or element.source_filename,
                             "source_type": source_type or element.extraction_method,
+                            "expires_at": expires_at,
                         },
                     )
                 )
@@ -263,13 +288,71 @@ class MultimodalStore:
         """Backward-compatible single-query entry point."""
         return self.search_many([query], session_id, limit, filters)
 
-    def delete_session(self, session_id: str) -> None:
-        """Erase new-schema vectors for one browser session only."""
-        from qdrant_client.models import FilterSelector
-
-        if self.client.collection_exists(self.settings.multimodal_collection):
-            self.client.delete(
-                collection_name=self.settings.multimodal_collection,
-                points_selector=FilterSelector(filter=session_filter(session_id)),
-                wait=True,
+    def _delete_points_and_assets(
+        self, selection: Filter, asset_store: Any | None
+    ) -> int:
+        """Delete the selected points, then any figure image no other point uses."""
+        name = self.settings.multimodal_collection
+        if not self.client.collection_exists(name):
+            return 0
+        self._ensure_retention_indexes()
+        image_keys: set[str] = set()
+        count = 0
+        offset = None
+        while True:
+            points, offset = self.client.scroll(
+                collection_name=name,
+                scroll_filter=selection,
+                limit=1_000,
+                offset=offset,
+                with_payload=["image_key"],
+                with_vectors=False,
             )
+            count += len(points)
+            image_keys.update(
+                key for point in points if (key := (point.payload or {}).get("image_key"))
+            )
+            if offset is None:
+                break
+        self.client.delete(
+            collection_name=name,
+            points_selector=FilterSelector(filter=selection),
+            wait=True,
+        )
+        if asset_store is not None:
+            for key in image_keys:
+                # Identical images can share a key; keep it while anyone still uses it.
+                still_used = self.client.count(
+                    collection_name=name,
+                    count_filter=Filter(
+                        must=[FieldCondition(key="image_key", match=MatchValue(value=key))]
+                    ),
+                    exact=True,
+                ).count
+                if still_used:
+                    continue
+                try:
+                    asset_store.delete(key)
+                except Exception as exc:  # noqa: BLE001 - one asset must not stop cleanup.
+                    logger.warning("Asset deletion failed (%s)", type(exc).__name__)
+        return count
+
+    def delete_session(self, session_id: str, asset_store: Any | None = None) -> None:
+        """Erase this browser session's vectors and its figure images."""
+        self._delete_points_and_assets(session_filter(session_id), asset_store)
+
+    def delete_expired(self, asset_store: Any | None = None) -> int:
+        """Delete points past their 24-hour retention, plus their figure images.
+
+        Points written before retention was added carry no expires_at; they are
+        treated as expired so nothing is kept indefinitely.
+        """
+        expired = Filter(
+            should=[
+                FieldCondition(
+                    key="expires_at", range=DatetimeRange(lt=datetime.now(UTC))
+                ),
+                IsEmptyCondition(is_empty=PayloadField(key="expires_at")),
+            ]
+        )
+        return self._delete_points_and_assets(expired, asset_store)

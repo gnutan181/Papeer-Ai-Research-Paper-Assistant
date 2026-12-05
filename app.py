@@ -60,7 +60,10 @@ def get_graph():
 @st.cache_data(ttl=3600, show_spinner=False)
 def cleanup_expired_documents() -> bool:
     """Run the shared cleanup at most once per process per hour."""
+    settings = load_settings()
     delete_expired_documents()
+    # Figure/table vectors and their images carry the same 24-hour promise.
+    MultimodalStore(settings).delete_expired(make_asset_store(settings))
     return True
 
 
@@ -118,7 +121,9 @@ with st.sidebar:
     if st.button("Delete my documents", use_container_width=True, type="secondary"):
         try:
             delete_session_documents(session_id)
-            MultimodalStore(settings).delete_session(session_id)
+            MultimodalStore(settings).delete_session(
+                session_id, make_asset_store(settings)
+            )
             st.session_state.chat_history = []
             # A fresh ID prevents any late request from reusing deleted vectors.
             st.session_state.session_id = str(uuid.uuid4())
