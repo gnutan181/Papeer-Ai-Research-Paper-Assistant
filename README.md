@@ -48,7 +48,8 @@ exposes the rails to the LangGraph graph, which stays the main workflow.
 | Point | What runs | On a hit |
 | --- | --- | --- |
 | Input (new `input_guard` node, before the router; also `/btw`) | Llama Prompt Guard 2 (injection / jailbreak) and `gpt-oss-safeguard-20b` (unsafe content), in parallel | Polite refusal; no router, retrieval, Tavily or LLM call runs |
-| Retrieval (inside the retrieval tool, `web_search`, `web_fallback` and claim verification) | Prompt Guard 2 on every chunk and Tavily result, split into overlapping windows that fit its 512-token limit | Chunk dropped and its source logged; the existing relevance grading, rewrite, web fallback and abstention handle what remains |
+| Upload (`add_paper`, for files, URLs and ArXiv papers) | Prompt Guard 2 once on every page, split into overlapping windows that fit its 512-token limit; chunks are stored with `guardrail_scanned=true` | Flagged pages are left out of the index; an upload whose every page is flagged is refused; a scan that cannot finish stores nothing |
+| Retrieval (inside the retrieval tool, `web_search`, `web_fallback` and claim verification) | Prompt Guard 2 on every Tavily result and on any chunk not scanned at upload (figure captions, documents indexed before upload scans) | Chunk dropped and its source logged; the existing relevance grading, rewrite, web fallback and abstention handle what remains |
 | Output (`generate_answer`) | `validate_citations()` removes citations that do not match retrieved evidence, then `gpt-oss-safeguard-20b` checks the answer | Answer withheld |
 
 Llama Guard 4 was the original choice for content safety, but Groq
@@ -68,6 +69,10 @@ question, document text or keys (NeMo's own text-bearing INFO logs are muted).
 | `GUARDRAIL_TIMEOUT_SECONDS` | `10` | Per-call timeout for the guardrail models |
 | `PROMPT_GUARD_MODEL` | `meta-llama/llama-prompt-guard-2-86m` | Injection / jailbreak classifier |
 | `SAFETY_GUARD_MODEL` | `openai/gpt-oss-safeguard-20b` | Content-safety classifier |
+| `PROMPT_GUARD_BACKEND` | `groq` | `local` runs Prompt Guard 2 in-process with transformers instead of on Groq (no request limit; needs `HF_TOKEN` and Meta's licence accepted on Hugging Face) |
+| `PROMPT_GUARD_LOCAL_MODEL` | `meta-llama/Llama-Prompt-Guard-2-86M` | Hugging Face model used by the local backend |
+| `PROMPT_GUARD_RPM` | `10` | Prompt Guard requests per minute this process sends to Groq; extra requests wait their turn instead of failing on 429. `0` turns the limit off |
+| `SAFETY_GUARD_RPM` | `0` | The same limit for the safety model (off by default) |
 
 On Groq's free tier `gpt-oss-safeguard-20b` is limited to 3 requests and 2,000
 tokens per minute, roughly one to two questions a minute with input and

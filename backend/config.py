@@ -26,6 +26,20 @@ def _threshold(value: str) -> float:
     return threshold
 
 
+def _prompt_guard_backend(value: str) -> str:
+    backend = value.strip().lower() or "groq"
+    if backend not in {"groq", "local"}:
+        raise ValueError("PROMPT_GUARD_BACKEND must be groq or local.")
+    return backend
+
+
+def _rpm(value: str) -> int:
+    rpm = int(value or 0)
+    if rpm < 0:
+        raise ValueError("Guard model RPM limits cannot be negative.")
+    return rpm
+
+
 @dataclass(frozen=True)
 class Settings:
     """Settings model; the four leading fields retain legacy positional use."""
@@ -63,6 +77,14 @@ class Settings:
     guardrail_timeout_seconds: float = 10.0
     prompt_guard_model: str = "meta-llama/llama-prompt-guard-2-86m"
     safety_guard_model: str = "openai/gpt-oss-safeguard-20b"
+    # "groq" calls Prompt Guard 2 on Groq; "local" runs it in-process with
+    # transformers, which has no request limit.
+    prompt_guard_backend: str = "groq"
+    prompt_guard_local_model: str = "meta-llama/Llama-Prompt-Guard-2-86M"
+    # Requests per minute this process may send to each Groq guard model;
+    # 0 means no client-side limit. load_settings() defaults Prompt Guard to 10.
+    prompt_guard_rpm: int = 0
+    safety_guard_rpm: int = 0
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -146,6 +168,14 @@ def load_settings() -> Settings:
             safety_guard_model=os.getenv(
                 "SAFETY_GUARD_MODEL", "openai/gpt-oss-safeguard-20b"
             ).strip(),
+            prompt_guard_backend=_prompt_guard_backend(
+                os.getenv("PROMPT_GUARD_BACKEND", "groq")
+            ),
+            prompt_guard_local_model=os.getenv(
+                "PROMPT_GUARD_LOCAL_MODEL", "meta-llama/Llama-Prompt-Guard-2-86M"
+            ).strip(),
+            prompt_guard_rpm=_rpm(os.getenv("PROMPT_GUARD_RPM", "10")),
+            safety_guard_rpm=_rpm(os.getenv("SAFETY_GUARD_RPM", "0")),
         )
     except (TypeError, ValueError) as exc:
         raise ConfigurationError("Invalid Papeer configuration value.") from exc

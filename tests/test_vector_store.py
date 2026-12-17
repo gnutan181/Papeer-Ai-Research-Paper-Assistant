@@ -48,7 +48,14 @@ class FakeClient:
 
 
 def _configure(monkeypatch, client):
-    settings = Settings("groq", "https://qdrant.example.test", "qdrant", "tavily")
+    # Storage tests; the upload scan is covered in tests/test_reported_bugs.py.
+    settings = Settings(
+        "groq",
+        "https://qdrant.example.test",
+        "qdrant",
+        "tavily",
+        guardrails_enabled=False,
+    )
     monkeypatch.setattr(vector_store, "_settings", lambda: settings)
     monkeypatch.setattr(vector_store, "_get_client", lambda: client)
     monkeypatch.setattr(vector_store, "_get_embeddings", lambda: FakeEmbeddings())

@@ -33,6 +33,11 @@ from qdrant_client.models import (
 )
 
 from backend.config import Settings, load_settings
+from backend.guardrails import (
+    SCANNED_AT_UPLOAD_KEY,
+    is_prescanned,
+    screen_documents_for_indexing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +236,9 @@ def add_paper(
     if existing:
         return False
 
+    # Scan each page once here instead of on every question that retrieves it.
+    docs = screen_documents_for_indexing(docs, _settings())
+
     expires_at = datetime.now(UTC) + DOCUMENT_TTL
     vectors = _get_embeddings().embed_documents(
         [_contextual_content(document) for document in docs]
@@ -259,6 +267,7 @@ def add_paper(
             "parent_content": document.metadata.get("parent_content"),
             "source_url": source_url,
             "expires_at": expires_at.isoformat(),
+            SCANNED_AT_UPLOAD_KEY: is_prescanned(document),
         }
         points.append(PointStruct(id=point_id, vector=vector, payload=payload))
     for batch_number, start in enumerate(

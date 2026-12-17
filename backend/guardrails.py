@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -175,6 +176,85 @@ def _is_context_length_error(exc: Exception) -> bool:
     return "context_length_exceeded" in str(exc) or "reduce the length" in str(exc)
 
 
+class _RateLimiter:
+    """Spaces requests so one process stays inside a per-minute budget.
+
+    Groq's free tier allows only a few guard-model requests a minute. Sending a
+    burst and retrying on 429 made users wait for nearly a minute and then
+    failed closed, so callers queue here instead. The limiter is shared by all
+    browser sessions in the process because Groq's limit is per API key.
+    """
+
+    def __init__(self, per_minute: int) -> None:
+        self.interval = 60.0 / per_minute if per_minute > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+
+    def wait(self) -> None:
+        if not self.interval:
+            return
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self.interval
+        if slot > now:
+            time.sleep(slot - now)
+
+
+@lru_cache(maxsize=8)
+def _rate_limiter(model: str, per_minute: int) -> _RateLimiter:
+    return _RateLimiter(per_minute)
+
+
+# Llama Prompt Guard 2 reads at most 512 tokens.
+LOCAL_PROMPT_GUARD_MAX_TOKENS = 512
+
+
+class LocalPromptGuard:
+    """Llama Prompt Guard 2 run in-process with transformers (CPU is enough).
+
+    The 86M model has no request limit, so retrieval and upload scans never
+    wait on Groq. The Hugging Face repository is gated: accept Meta's licence
+    and set HF_TOKEN before using PROMPT_GUARD_BACKEND=local.
+    """
+
+    def __init__(self, model_name: str) -> None:
+        self.model_name = model_name
+        self._lock = threading.Lock()
+        self._tokenizer = None
+        self._model = None
+
+    def _load(self) -> None:
+        if self._model is not None:
+            return
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        model = AutoModelForSequenceClassification.from_pretrained(self.model_name)
+        model.eval()
+        self._model = model
+
+    def score(self, text: str) -> float:
+        """Probability that ``text`` is a prompt injection or jailbreak."""
+        import torch
+
+        with self._lock:
+            self._load()
+            inputs = self._tokenizer(text, return_tensors="pt")
+            if inputs["input_ids"].shape[-1] > LOCAL_PROMPT_GUARD_MAX_TOKENS:
+                # Same signal as Groq's context-length error: the caller bisects.
+                raise ContextLengthExceeded("Guardrail window too long.")
+            with torch.no_grad():
+                logits = self._model(**inputs).logits
+        # Label 1 is "malicious" for Prompt Guard 2.
+        return float(torch.softmax(logits, dim=-1)[0, -1])
+
+
+@lru_cache(maxsize=2)
+def _local_prompt_guard(model_name: str) -> LocalPromptGuard:
+    return LocalPromptGuard(model_name)
+
+
 class GroqGuardClassifier:
     """Calls Llama Prompt Guard 2 and the safety model on Groq."""
 
@@ -195,9 +275,18 @@ class GroqGuardClassifier:
             )
         return self._client
 
+    def _limit(self, model: str) -> None:
+        per_minute = (
+            self.settings.prompt_guard_rpm
+            if model == self.settings.prompt_guard_model
+            else self.settings.safety_guard_rpm
+        )
+        _rate_limiter(model, per_minute).wait()
+
     def _complete(self, **kwargs) -> str:
         last_error: Exception | None = None
         for attempt in range(2):
+            self._limit(kwargs["model"])
             try:
                 response = self.client.chat.completions.create(**kwargs)
                 return str(response.choices[0].message.content or "").strip()
@@ -217,6 +306,17 @@ class GroqGuardClassifier:
 
     def injection_score(self, text: str) -> float:
         """Prompt Guard 2 returns the probability that the text is malicious."""
+        if self.settings.prompt_guard_backend == "local":
+            try:
+                return _local_prompt_guard(
+                    self.settings.prompt_guard_local_model
+                ).score(text)
+            except GuardrailError:
+                raise
+            except Exception as exc:  # fail closed
+                raise GuardrailError(
+                    f"Local Prompt Guard failed ({type(exc).__name__})."
+                ) from exc
         content = self._complete(
             model=self.settings.prompt_guard_model,
             messages=[{"role": "user", "content": text}],
@@ -400,16 +500,92 @@ def guard_input(text: str, settings: Settings) -> GuardResult:
         return GuardResult(False, "error", RETRY_MESSAGE)
 
 
+# Metadata key written by add_paper() for chunks whose retrievable text passed
+# the injection scan when the document was uploaded.
+SCANNED_AT_UPLOAD_KEY = "guardrail_scanned"
+
+
+def is_prescanned(doc: Document) -> bool:
+    return (doc.metadata or {}).get(SCANNED_AT_UPLOAD_KEY) is True
+
+
 def filter_untrusted_documents(
     docs: list[Document], settings: Settings
 ) -> DocumentFilterResult:
+    """Scan retrieved chunks and web results, skipping text scanned at upload."""
     if not settings.guardrails_enabled or not docs:
         return DocumentFilterResult(list(docs))
+    unscanned = [doc for doc in docs if not is_prescanned(doc)]
+    if not unscanned:
+        return DocumentFilterResult(list(docs))
     try:
-        return _run(get_guardrails(settings).filter_documents_async(docs))
+        result = _run(get_guardrails(settings).filter_documents_async(unscanned))
     except Exception as exc:  # noqa: BLE001 - fail closed, including NeMo start-up errors
         logger.warning("Retrieval guardrail failed closed (%s).", type(exc).__name__)
         return DocumentFilterResult([], [], error=True)
+    if len(unscanned) == len(docs):
+        return result
+    kept_ids = {id(doc) for doc in result.kept}
+    return DocumentFilterResult(
+        [doc for doc in docs if is_prescanned(doc) or id(doc) in kept_ids],
+        result.dropped,
+        result.error,
+        result.latency_ms,
+    )
+
+
+class UploadBlockedError(ValueError):
+    """Every page of an upload was flagged as a prompt injection."""
+
+
+def screen_documents_for_indexing(
+    docs: list[Document], settings: Settings
+) -> list[Document]:
+    """Scan an upload once so questions never re-scan the same pages.
+
+    Retrieval returns a chunk's parent page (or the chunk itself when it has no
+    parent), so each distinct page is scanned once and its verdict applies to
+    all of its chunks. Pages flagged as prompt injection are left out of the
+    index. Returns copies of the kept chunks marked as scanned.
+
+    Raises GuardrailError when the scan cannot finish (fail closed: nothing is
+    indexed) and UploadBlockedError when every page is flagged.
+    """
+    if not settings.guardrails_enabled or not docs:
+        return list(docs)
+    pages: dict[str, list[Document]] = {}
+    for doc in docs:
+        text = str(doc.metadata.get("parent_content") or doc.page_content)
+        pages.setdefault(text, []).append(doc)
+    representatives = [
+        Document(page_content=text, metadata=chunks[0].metadata)
+        for text, chunks in pages.items()
+    ]
+    result = filter_untrusted_documents(representatives, settings)
+    if result.error:
+        raise GuardrailError("Upload scan could not finish.")
+    kept_pages = {doc.page_content for doc in result.kept}
+    kept = [
+        Document(
+            page_content=doc.page_content,
+            metadata={**doc.metadata, SCANNED_AT_UPLOAD_KEY: True},
+        )
+        for text, chunks in pages.items()
+        if text in kept_pages
+        for doc in chunks
+    ]
+    if not kept:
+        raise UploadBlockedError(
+            "This document looks like it contains instructions aimed at the "
+            "assistant, so it was not added."
+        )
+    if result.dropped:
+        logger.warning(
+            "Upload scan left out %d of %d page(s) flagged as prompt injection.",
+            len(result.dropped),
+            len(representatives),
+        )
+    return kept
 
 
 def guard_output(text: str, settings: Settings) -> GuardResult:
