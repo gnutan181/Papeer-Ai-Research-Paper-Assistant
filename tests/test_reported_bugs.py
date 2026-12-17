@@ -398,7 +398,7 @@ def test_live_question_goes_straight_to_web_search(monkeypatch):
     assert "https://ex.org/a" in result["answer"]
 
 
-# ── 4. Streamlit app reruns ────────────────────────────────────────────────────
+# ── 4 and 5. Streamlit app ────────────────────────────────────────────────────
 
 
 @pytest.fixture
@@ -435,3 +435,34 @@ def test_reruns_do_not_wrap_chat_input_again(app_test):
     # The old code replaced st.chat_input with a wrapper of the previous
     # wrapper on each rerun until the recursion limit crashed the app.
     assert st.chat_input is original
+
+
+def test_bad_arxiv_title_error_survives_the_rerun(app_test, monkeypatch):
+    at, paper_loader = app_test
+
+    def no_match(_query):
+        raise ValueError("no ArXiv paper matched")
+
+    monkeypatch.setattr(paper_loader, "load_arxiv", no_match)
+    at.run()
+    at.text_input(key="arxiv_input").input("Not A Real Paper Title 123")
+    at.button(key="btn_load_arxiv").click().run()
+
+    assert not at.exception
+    errors = [e.value for e in at.sidebar.error]
+    assert any("Could not load that ArXiv paper" in text for text in errors)
+
+
+def test_saved_upload_messages_are_shown_after_the_rerun(app_test):
+    at, _ = app_test
+    at.session_state["file_load_messages"] = [
+        ("error", "Could not add a.pdf: the safety scan is busy.")
+    ]
+    at.run()
+
+    assert [e.value for e in at.sidebar.error] == [
+        "Could not add a.pdf: the safety scan is busy."
+    ]
+    # Shown once, then cleared, like the URL results.
+    at.run()
+    assert not at.sidebar.error

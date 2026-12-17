@@ -19,6 +19,7 @@ from backend.audio.transcription import (
 )
 from backend.btw_handler import handle_btw
 from backend.config import ConfigurationError, load_settings
+from backend.guardrails import GuardrailError, UploadBlockedError
 from backend.ingestion.indexing import index_uploaded_document
 from backend.ingestion.validators import ValidationError, parse_url_list
 from backend.ingestion.pipeline import ingest_upload, make_asset_store
@@ -85,6 +86,24 @@ def _conversation_messages() -> list[HumanMessage | AIMessage]:
     return messages
 
 
+def _load_error_message(name: str, exc: Exception) -> str:
+    """A user-facing reason for a failed upload, without internal details."""
+    if isinstance(exc, UploadBlockedError):
+        return f"Not added {name}: {exc}"
+    if isinstance(exc, GuardrailError):
+        return (
+            f"Could not add {name}: the safety scan is busy. "
+            "Please try again in a minute."
+        )
+    return f"Could not process {name}."
+
+
+def _show_saved_messages(key: str) -> None:
+    """Show results saved before the last st.rerun(), which clears the page."""
+    for level, text in st.session_state.pop(key, []):
+        getattr(st, level)(text)
+
+
 def _add_documents(
     docs, document_id: str, document_title: str, source_type: str
 ) -> bool:
@@ -146,10 +165,13 @@ with st.sidebar:
         key="uploader",
         label_visibility="collapsed",
     )
+    # Results are kept across the rerun below so errors stay visible.
+    _show_saved_messages("file_load_messages")
     if st.button("Add Files", use_container_width=True, key="btn_add_files"):
         if not uploaded_files:
             st.warning("No files selected.")
         else:
+            file_messages: list[tuple[str, str]] = []
             with st.spinner("Processing files…"):
                 for uploaded_file in uploaded_files:
                     file_bytes = uploaded_file.getvalue()
@@ -183,23 +205,32 @@ with st.sidebar:
                                 counts[element.content_type] = (
                                     counts.get(element.content_type, 0) + 1
                                 )
-                            st.success(
-                                f"Added: {uploaded_file.name} ({', '.join(f'{kind}: {count}' for kind, count in counts.items())})"
+                            file_messages.append(
+                                (
+                                    "success",
+                                    f"Added: {uploaded_file.name} ({', '.join(f'{kind}: {count}' for kind, count in counts.items())})",
+                                )
                             )
-                            for warning in result.warnings:
-                                st.warning(warning)
+                            file_messages.extend(
+                                ("warning", warning) for warning in result.warnings
+                            )
                             if multimodal_warning:
-                                st.warning(multimodal_warning)
+                                file_messages.append(("warning", multimodal_warning))
                         else:
-                            st.info(f"Already loaded: {uploaded_file.name}")
-                    except Exception:
+                            file_messages.append(
+                                ("info", f"Already loaded: {uploaded_file.name}")
+                            )
+                    except Exception as exc:
                         logger.exception(
                             "Upload processing failed for %s", uploaded_file.name
                         )
-                        st.error(f"Could not process {uploaded_file.name}.")
+                        file_messages.append(
+                            ("error", _load_error_message(uploaded_file.name, exc))
+                        )
                     finally:
                         if temp_path:
                             Path(temp_path).unlink(missing_ok=True)
+            st.session_state.file_load_messages = file_messages
             st.rerun()
 
     st.markdown("**Web Pages**")
@@ -211,8 +242,7 @@ with st.sidebar:
         placeholder="https://example.com/paper",
     )
     # Results are kept across the rerun below so blocked URLs stay visible.
-    for level, text in st.session_state.pop("url_load_messages", []):
-        getattr(st, level)(text)
+    _show_saved_messages("url_load_messages")
     if st.button("Load URLs", use_container_width=True, key="btn_load_urls"):
         try:
             urls = parse_url_list(url_input, settings)
@@ -239,9 +269,9 @@ with st.sidebar:
                     except ValidationError as exc:
                         logger.warning("Blocked URL load: %s", exc)
                         messages.append(("error", f"Blocked {url[:60]}: {exc}"))
-                    except Exception:
+                    except Exception as exc:
                         logger.exception("Web page loading failed")
-                        messages.append(("error", f"Could not load {url[:60]}."))
+                        messages.append(("error", _load_error_message(url[:60], exc)))
             st.session_state.url_load_messages = messages
             st.rerun()
 
@@ -252,10 +282,13 @@ with st.sidebar:
         label_visibility="collapsed",
         placeholder="1706.03762 or Attention Is All You Need",
     )
+    # Results are kept across the rerun below so errors stay visible.
+    _show_saved_messages("arxiv_load_messages")
     if st.button("Load ArXiv Paper", use_container_width=True, key="btn_load_arxiv"):
         if not arxiv_query.strip():
             st.warning("Enter a paper title or ArXiv ID.")
         else:
+            arxiv_messages: list[tuple[str, str]] = []
             with st.spinner("Loading from ArXiv…"):
                 try:
                     docs = load_arxiv(arxiv_query.strip())
@@ -272,10 +305,20 @@ with st.sidebar:
                         title,
                         "pdf",
                     )
-                    st.success(f"{'Loaded' if inserted else 'Already loaded'}: {title}")
-                except Exception:
+                    arxiv_messages.append(
+                        ("success", f"{'Loaded' if inserted else 'Already loaded'}: {title}")
+                    )
+                except Exception as exc:
                     logger.exception("ArXiv loading failed")
-                    st.error("Could not load that ArXiv paper.")
+                    arxiv_messages.append(
+                        (
+                            "error",
+                            _load_error_message("that ArXiv paper", exc)
+                            if isinstance(exc, (GuardrailError, UploadBlockedError))
+                            else "Could not load that ArXiv paper. Check the title or ID and try again.",
+                        )
+                    )
+            st.session_state.arxiv_load_messages = arxiv_messages
             st.rerun()
 
     st.divider()
