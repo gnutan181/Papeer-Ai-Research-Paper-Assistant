@@ -8,6 +8,7 @@
 """
 
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -395,3 +396,42 @@ def test_live_question_goes_straight_to_web_search(monkeypatch):
 
     assert [name for name, _ in calls] == ["router", "relevancy", "answer"]
     assert "https://ex.org/a" in result["answer"]
+
+
+# ── 4. Streamlit app reruns ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def app_test(monkeypatch):
+    """Run app.py with Streamlit's test harness and every service stubbed."""
+    from streamlit.testing.v1 import AppTest
+
+    from backend import paper_loader
+    from backend.retrieval import multimodal_store
+
+    monkeypatch.setattr(vector_store, "list_papers", lambda _s: [])
+    monkeypatch.setattr(vector_store, "delete_expired_documents", lambda: None)
+    monkeypatch.setattr(
+        multimodal_store,
+        "MultimodalStore",
+        lambda *_a, **_k: SimpleNamespace(delete_expired=lambda *_: None),
+    )
+    monkeypatch.setattr(rag_graph, "build_graph", lambda: SimpleNamespace())
+    monkeypatch.chdir(ROOT)
+    monkeypatch.syspath_prepend(str(ROOT))
+    sys.modules.pop("app", None)
+    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=60), paper_loader
+
+
+def test_reruns_do_not_wrap_chat_input_again(app_test):
+    import streamlit as st
+
+    at, _ = app_test
+    original = st.chat_input
+    at.run()
+    for _ in range(5):
+        at.run()
+    assert not at.exception
+    # The old code replaced st.chat_input with a wrapper of the previous
+    # wrapper on each rerun until the recursion limit crashed the app.
+    assert st.chat_input is original

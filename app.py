@@ -323,12 +323,15 @@ if st.session_state.get("pending_transcript"):
         del st.session_state.pending_transcript
         st.rerun()
 
-_streamlit_chat_input = st.chat_input
+def _read_chat_input() -> str | None:
+    """Return the submitted question, transcribing recorded audio first.
 
-
-def _multimodal_chat_input(*_args, **_kwargs):
-    """Use the current Streamlit audio API while retaining the old string path."""
-    value = _streamlit_chat_input(
+    This calls st.chat_input directly. Replacing st.chat_input with a wrapper
+    wrapped the previous wrapper on every rerun (Streamlit re-executes this
+    script), so the call chain grew until Python's recursion limit crashed the
+    app for every user of the process.
+    """
+    value = st.chat_input(
         "Type or record your question",
         accept_audio=settings.enable_audio_input,
         audio_sample_rate=16000,
@@ -354,9 +357,7 @@ def _multimodal_chat_input(*_args, **_kwargs):
     return None
 
 
-st.chat_input = _multimodal_chat_input
-
-if prompt := st.chat_input("Ask about your papers, verify a claim, or search the web…"):
+if prompt := _read_chat_input():
     is_btw = prompt.strip().lower().startswith("/btw")
     if is_btw:
         query = prompt.strip()[4:].strip()
