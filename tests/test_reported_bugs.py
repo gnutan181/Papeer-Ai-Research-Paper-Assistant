@@ -9,6 +9,7 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("GROQ_API_KEY", "test")
 os.environ.setdefault("QDRANT_URL", "https://qdrant.example.test")
@@ -17,9 +18,10 @@ os.environ.setdefault("TAVILY_API_KEY", "test")
 
 import pytest
 from langchain_core.documents import Document
+from langchain_core.messages import AIMessage, HumanMessage
 
 from backend import guardrails, rag_graph, vector_store
-from backend.models import RelevancyDecision
+from backend.models import QueryRewrite, RelevancyDecision, RouterDecision
 from tests.test_guardrails import (  # noqa: F401 - fixture
     PROMPT_GUARD,
     FakeGroq,
@@ -267,3 +269,129 @@ def test_prompt_guard_settings_are_read_from_the_environment(monkeypatch):
     monkeypatch.setenv("PROMPT_GUARD_BACKEND", "cloud")
     with pytest.raises(ConfigurationError):
         load_settings()
+
+
+# ── 3. Fewer main-model requests per question ─────────────────────────────────
+
+
+def _patch_llms(monkeypatch, calls, *, relevant, route="retrieve"):
+    router_result = RouterDecision(
+        route=route,
+        search_queries=["regularisation methods", "dropout weight decay"]
+        if route == "retrieve"
+        else [],
+    )
+    monkeypatch.setattr(
+        rag_graph, "router_chain", Recorder(calls, "router", router_result)
+    )
+    monkeypatch.setattr(
+        rag_graph,
+        "multi_query_llm",
+        Recorder(calls, "multi_query", SimpleNamespace(queries=["v1", "v2"])),
+    )
+    monkeypatch.setattr(
+        rag_graph,
+        "relevancy_llm",
+        Recorder(
+            calls, "relevancy", RelevancyDecision(is_relevant=relevant, reason="")
+        ),
+    )
+    monkeypatch.setattr(
+        rag_graph,
+        "rewrite_llm",
+        Recorder(
+            calls,
+            "rewrite",
+            QueryRewrite(query="regularization techniques", variants=["dropout"]),
+        ),
+    )
+    monkeypatch.setattr(
+        rag_graph,
+        "llm",
+        Recorder(calls, "answer", AIMessage(content="Dropout and weight decay [S1].")),
+    )
+    monkeypatch.setattr(rag_graph, "_loaded_paper_titles", lambda _s: "Paper")
+
+
+class FakeTavily:
+    def __init__(self, **_kw):
+        pass
+
+    def search(self, *_a, **_kw):
+        return {"results": [{"url": "https://ex.org/a", "title": "A", "content": "x"}]}
+
+
+def _ask(question):
+    return rag_graph.build_graph().invoke(
+        {
+            "messages": [HumanMessage(content=question)],
+            "session_id": "s",
+            "query": question,
+            "retrieved_docs": [],
+            "retrieval_attempts": 0,
+            "rewrite_count": 0,
+            "search_filters": {},
+            "search_queries": [],
+            "web_fallback_attempted": False,
+        }
+    )
+
+
+def test_answered_question_uses_three_model_requests(monkeypatch):
+    calls = []
+    _patch_llms(monkeypatch, calls, relevant=True)
+    seen_queries = []
+
+    def fake_retrieve(queries, **_kw):
+        seen_queries.extend(queries)
+        return [Document(page_content=PAGE, metadata={"document_title": "Paper"})]
+
+    monkeypatch.setattr(rag_graph, "retrieve_uploaded_evidence", fake_retrieve)
+
+    result = _ask("What types of regularization were used?")
+
+    # Was: router, multi_query, agent, relevancy, answer (5).
+    assert [name for name, _ in calls] == ["router", "relevancy", "answer"]
+    assert "Dropout and weight decay" in result["answer"]
+    # The router's query variants still reach retrieval.
+    assert "dropout weight decay" in seen_queries
+
+
+def test_not_found_question_uses_five_model_requests(monkeypatch):
+    calls = []
+    _patch_llms(monkeypatch, calls, relevant=False)
+    monkeypatch.setattr(
+        rag_graph,
+        "retrieve_uploaded_evidence",
+        lambda *_a, **_k: [Document(page_content="off topic")],
+    )
+    monkeypatch.setattr(rag_graph, "TavilyClient", FakeTavily)
+
+    result = _ask("What types of regularization were used?")
+
+    # Was 9: router, multi_query, agent, relevancy, rewrite, multi_query,
+    # agent, relevancy, relevancy.
+    assert [name for name, _ in calls] == [
+        "router",
+        "relevancy",
+        "rewrite",
+        "relevancy",
+        "relevancy",
+    ]
+    assert "wasn't able to find relevant information" in result["answer"]
+
+
+def test_live_question_goes_straight_to_web_search(monkeypatch):
+    calls = []
+    _patch_llms(monkeypatch, calls, relevant=True, route="web_search")
+    monkeypatch.setattr(rag_graph, "TavilyClient", FakeTavily)
+
+    def no_paper_search(*_a, **_k):
+        raise AssertionError("live questions must not search the papers")
+
+    monkeypatch.setattr(rag_graph, "retrieve_uploaded_evidence", no_paper_search)
+
+    result = _ask("What is the price of gold today?")
+
+    assert [name for name, _ in calls] == ["router", "relevancy", "answer"]
+    assert "https://ex.org/a" in result["answer"]

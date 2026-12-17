@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class BtwRouteDecision(BaseModel):
@@ -8,7 +8,9 @@ class BtwRouteDecision(BaseModel):
 
 
 class RouterDecision(BaseModel):
-    route: Literal["retrieve", "verify_claim", "direct_answer"]
+    route: Literal["retrieve", "web_search", "verify_claim", "direct_answer"]
+    # Filled for "retrieve" so the graph needs no separate query-expansion call.
+    search_queries: list[str] = Field(default_factory=list)
 
 
 class RelevancyDecision(BaseModel):
@@ -26,6 +28,11 @@ class MetadataFilters(BaseModel):
 
 class QueryVariants(BaseModel):
     queries: list[str]
+
+
+class QueryRewrite(BaseModel):
+    query: str
+    variants: list[str] = Field(default_factory=list)
 
 
 class SupersedingPaper(BaseModel):

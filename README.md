@@ -74,6 +74,14 @@ question, document text or keys (NeMo's own text-bearing INFO logs are muted).
 | `PROMPT_GUARD_RPM` | `10` | Prompt Guard requests per minute this process sends to Groq; extra requests wait their turn instead of failing on 429. `0` turns the limit off |
 | `SAFETY_GUARD_RPM` | `0` | The same limit for the safety model (off by default) |
 
+Groq requests per question: the main model is called 3 times for an answered
+paper question (router, which also writes the query variants; relevance check;
+answer) and 5 times when nothing relevant is found (plus the query rewrite and
+two more relevance checks). The guard models add one Prompt Guard and two
+safety calls; pages uploaded by the user are not re-scanned. On a free tier
+with a daily request cap per model this still limits the number of questions a
+day, so use a paid tier for real traffic.
+
 On Groq's free tier `gpt-oss-safeguard-20b` is limited to 3 requests and 2,000
 tokens per minute, roughly one to two questions a minute with input and
 output checks. Use a paid tier for real traffic; otherwise the rails fail
