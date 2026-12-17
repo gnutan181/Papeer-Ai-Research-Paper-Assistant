@@ -395,6 +395,10 @@ QUERY_REWRITE_SYSTEM = (
     "Return ONLY the rewritten query as plain text. No explanation, no preamble."
 )
 
+# The relevance grader reads each retrieved page, not a short prefix: the
+# passage that answers a question is often far from the top of the page.
+RELEVANCY_EXCERPT_CHARS = 4000
+
 
 # ── Nodes ─────────────────────────────────────────────────────────────────────
 
@@ -522,12 +526,32 @@ def agent_node(state: RAGState) -> dict:
     return updates
 
 
+def _relevancy_excerpt(doc: Document) -> str:
+    """The page as the answer will see it, bounded around the matched chunk."""
+    page = doc.page_content or ""
+    if len(page) <= RELEVANCY_EXCERPT_CHARS:
+        return page
+    matched = str((doc.metadata or {}).get("matched_chunk") or "")
+    position = page.find(matched) if matched else -1
+    if position < 0:
+        if not matched:
+            return page[:RELEVANCY_EXCERPT_CHARS]
+        head = page[: max(RELEVANCY_EXCERPT_CHARS - len(matched), 0)]
+        return f"{matched}\n…\n{head}"[:RELEVANCY_EXCERPT_CHARS]
+    # Centre the window on the chunk that made this page rank.
+    slack = max(RELEVANCY_EXCERPT_CHARS - len(matched), 0)
+    start = max(0, min(position - slack // 2, len(page) - RELEVANCY_EXCERPT_CHARS))
+    return page[start : start + RELEVANCY_EXCERPT_CHARS]
+
+
 def relevancy_check_node(state: RAGState) -> dict:
     if state.get("guardrail_message"):
         return {}
     query = state["query"]
     docs = state.get("retrieved_docs") or []
-    doc_snippets = "\n\n---\n\n".join(doc.page_content[:300] for doc in docs[:3])
+    doc_snippets = "\n\n---\n\n".join(
+        excerpt for doc in docs if (excerpt := _relevancy_excerpt(doc).strip())
+    )
     if not doc_snippets:
         return {"is_relevant": False}
     prompt = (
