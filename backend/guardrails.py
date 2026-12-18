@@ -15,10 +15,13 @@ the user's text, document text or API keys.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -162,17 +165,56 @@ MAX_RETRY_DELAY_SECONDS = 20.0
 
 
 def _retry_delay(exc: Exception) -> float:
+    hinted = _retry_after_hint(exc)
+    return min(max(hinted, MIN_RETRY_DELAY_SECONDS), MAX_RETRY_DELAY_SECONDS)
+
+
+def _retry_after_hint(exc: Exception) -> float:
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) or {}
     try:
-        hinted = float(headers.get("retry-after", 0))
+        return float(headers.get("retry-after", 0))
     except (TypeError, ValueError):
-        hinted = 0.0
-    return min(max(hinted, MIN_RETRY_DELAY_SECONDS), MAX_RETRY_DELAY_SECONDS)
+        return 0.0
 
 
 def _is_context_length_error(exc: Exception) -> bool:
     return "context_length_exceeded" in str(exc) or "reduce the length" in str(exc)
+
+
+# Longest a single Prompt Guard call may queue for a free rate-limit slot.
+# A first question over many long chunks needs ~24 windows, which at 10
+# requests/minute is ~2.5 minutes; beyond that the rail fails closed.
+MAX_THROTTLE_WAIT_SECONDS = 180.0
+# Verdicts are cached by window text: retrieval keeps returning the same chunks
+# of the same papers, so repeat questions rarely need any Prompt Guard calls.
+SCORE_CACHE_SIZE = 20_000
+
+
+class _MinuteRateLimiter:
+    """Blocks callers so at most ``per_minute`` calls start in any 60 seconds."""
+
+    def __init__(self, per_minute: int) -> None:
+        self.per_minute = per_minute
+        self._starts: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self, max_wait: float = MAX_THROTTLE_WAIT_SECONDS) -> None:
+        if self.per_minute <= 0:
+            return
+        deadline = time.monotonic() + max_wait
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._starts and now - self._starts[0] >= 60.0:
+                    self._starts.popleft()
+                if len(self._starts) < self.per_minute:
+                    self._starts.append(now)
+                    return
+                wait = self._starts[0] + 60.0 - now
+            if now + wait > deadline:
+                raise GuardrailError("Guardrail rate limit queue is full.")
+            time.sleep(wait + 0.05)
 
 
 class GroqGuardClassifier:
@@ -181,6 +223,11 @@ class GroqGuardClassifier:
     def __init__(self, settings: Settings, client: object | None = None) -> None:
         self.settings = settings
         self._client = client
+        self._prompt_guard_limiter = _MinuteRateLimiter(
+            getattr(settings, "prompt_guard_rpm", 0)
+        )
+        self._score_cache: OrderedDict[str, float] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     @property
     def client(self):
@@ -197,7 +244,10 @@ class GroqGuardClassifier:
 
     def _complete(self, **kwargs) -> str:
         last_error: Exception | None = None
+        throttled = kwargs.get("model") == self.settings.prompt_guard_model
         for attempt in range(2):
+            if throttled:
+                self._prompt_guard_limiter.acquire()
             try:
                 response = self.client.chat.completions.create(**kwargs)
                 return str(response.choices[0].message.content or "").strip()
@@ -205,6 +255,13 @@ class GroqGuardClassifier:
                 if _is_context_length_error(exc):
                     raise ContextLengthExceeded("Guardrail window too long.") from exc
                 last_error = exc
+                if _retry_after_hint(exc) > MAX_RETRY_DELAY_SECONDS:
+                    # e.g. the daily request quota is used up: retrying is pointless.
+                    logger.warning(
+                        "Guardrail model quota exhausted; retry in %.0fs.",
+                        _retry_after_hint(exc),
+                    )
+                    break
                 if attempt == 0 and _is_transient(exc):
                     delay = _retry_delay(exc)
                     logger.info("Guardrail model busy; retrying in %.1fs.", delay)
@@ -229,9 +286,22 @@ class GroqGuardClassifier:
             raise GuardrailError("Prompt Guard returned an out-of-range score.")
         return score
 
+    def _cached_injection_score(self, text: str) -> float:
+        key = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        with self._cache_lock:
+            if key in self._score_cache:
+                self._score_cache.move_to_end(key)
+                return self._score_cache[key]
+        score = self.injection_score(text)  # only successful verdicts are cached
+        with self._cache_lock:
+            self._score_cache[key] = score
+            while len(self._score_cache) > SCORE_CACHE_SIZE:
+                self._score_cache.popitem(last=False)
+        return score
+
     def _window_score(self, text: str) -> float:
         try:
-            return self.injection_score(text)
+            return self._cached_injection_score(text)
         except ContextLengthExceeded:
             if len(text) <= MIN_WINDOW_CHARS:
                 raise

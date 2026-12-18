@@ -62,6 +62,8 @@ class Settings:
     guardrail_injection_threshold: float = 0.8
     guardrail_timeout_seconds: float = 10.0
     prompt_guard_model: str = "meta-llama/llama-prompt-guard-2-86m"
+    # Requests per minute allowed for Prompt Guard; 0 disables throttling.
+    prompt_guard_rpm: int = 0
     safety_guard_model: str = "openai/gpt-oss-safeguard-20b"
 
     @property
@@ -146,6 +148,8 @@ def load_settings() -> Settings:
             safety_guard_model=os.getenv(
                 "SAFETY_GUARD_MODEL", "openai/gpt-oss-safeguard-20b"
             ).strip(),
+            # Groq's free tier allows 10 Prompt Guard requests per minute.
+            prompt_guard_rpm=max(0, int(os.getenv("PROMPT_GUARD_RPM", "10"))),
         )
     except (TypeError, ValueError) as exc:
         raise ConfigurationError("Invalid Papeer configuration value.") from exc

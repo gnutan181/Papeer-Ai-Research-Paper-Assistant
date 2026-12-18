@@ -68,11 +68,20 @@ question, document text or keys (NeMo's own text-bearing INFO logs are muted).
 | `GUARDRAIL_TIMEOUT_SECONDS` | `10` | Per-call timeout for the guardrail models |
 | `PROMPT_GUARD_MODEL` | `meta-llama/llama-prompt-guard-2-86m` | Injection / jailbreak classifier |
 | `SAFETY_GUARD_MODEL` | `openai/gpt-oss-safeguard-20b` | Content-safety classifier |
+| `PROMPT_GUARD_RPM` | `10` | Prompt Guard requests started per minute; calls queue for a slot (up to 3 minutes, then the rail fails closed). `0` disables throttling |
 
 On Groq's free tier `gpt-oss-safeguard-20b` is limited to 3 requests and 2,000
 tokens per minute, roughly one to two questions a minute with input and
 output checks. Use a paid tier for real traffic; otherwise the rails fail
 closed and users see "please try again".
+
+Prompt Guard verdicts are cached per window of text, so chunks that are
+retrieved again are not re-scanned while the process runs. On the free tier
+Prompt Guard allows about 10 requests per minute and 100 per day; a summary
+question over eight long chunks needs about 24 windows, so a first question
+can take two to three minutes. When Groq reports that a quota resets later
+than the 20-second retry cap (for example the daily limit), the call is not
+retried and the rail fails closed at once.
 
 Evaluate the rails against the live models with:
 

@@ -443,3 +443,64 @@ def test_rails_messages_match_python_constants():
         UNSAFE_INPUT_MESSAGE,
         UNSAFE_OUTPUT_MESSAGE,
     }
+
+
+# ── Free-tier rate limits: cache and throttle ─────────────────────────────────
+
+
+def test_repeated_chunks_reuse_cached_verdicts(fake_groq):
+    classifier = GroqGuardClassifier(fake_groq.settings, client=fake_groq)
+    text = "Benign methods text. " * 200
+    first = classifier.max_injection_score(text)
+    calls_after_first = len(fake_groq.calls_to(PROMPT_GUARD))
+    assert classifier.max_injection_score(text) == first
+    assert len(fake_groq.calls_to(PROMPT_GUARD)) == calls_after_first
+
+
+def test_failed_verdicts_are_not_cached(fake_groq):
+    classifier = GroqGuardClassifier(fake_groq.settings, client=fake_groq)
+    fake_groq.failures = [ProviderError(401)]
+    with pytest.raises(guardrails.GuardrailError):
+        classifier.max_injection_score("hello")
+    assert classifier.max_injection_score("hello") < 0.5
+    assert len(fake_groq.calls_to(PROMPT_GUARD)) == 2
+
+
+def test_prompt_guard_calls_are_throttled_to_the_rate_limit(monkeypatch):
+    clock = {"now": 1000.0}
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(guardrails.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(guardrails.time, "sleep", fake_sleep)
+    client = FakeGroq()
+    classifier = GroqGuardClassifier(_settings(prompt_guard_rpm=2), client=client)
+    for word in ("one", "two", "three"):
+        classifier.injection_score(word)
+    assert len(client.calls_to(PROMPT_GUARD)) == 3
+    # The third call waited for the first slot of the minute to free up.
+    assert len(sleeps) == 1 and 59 < sleeps[0] < 61
+    # The safety model is not throttled by the Prompt Guard limit.
+    classifier.is_unsafe("What is attention?", "user question")
+    assert len(sleeps) == 1
+
+
+def test_throttle_fails_closed_when_the_queue_is_too_long(monkeypatch):
+    monkeypatch.setattr(guardrails, "MAX_THROTTLE_WAIT_SECONDS", 5.0)
+    limiter = guardrails._MinuteRateLimiter(1)
+    limiter.acquire()
+    with pytest.raises(guardrails.GuardrailError):
+        limiter.acquire(max_wait=5.0)
+
+
+def test_daily_quota_exhaustion_is_not_retried(fake_groq):
+    error = ProviderError(429, "rate limit reached on requests per day")
+    error.response = SimpleNamespace(headers={"retry-after": "26000"})
+    fake_groq.failures = [error]
+    classifier = GroqGuardClassifier(fake_groq.settings, client=fake_groq)
+    with pytest.raises(guardrails.GuardrailError):
+        classifier.injection_score("hello")
+    assert len(fake_groq.calls) == 1
