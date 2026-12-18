@@ -97,3 +97,61 @@ def test_too_many_running_uploads_are_refused(client, monkeypatch):
     ]
     assert statuses[:-1] == [200] * api.MAX_RUNNING_JOBS_PER_SESSION
     assert statuses[-1] == 429
+
+
+# ── Load errors match the Streamlit app's wording ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            "blocked",
+            "Not added that ArXiv paper: This document looks like it contains "
+            "instructions aimed at the assistant, so it was not added.",
+        ),
+        ("busy", "Could not add that ArXiv paper: the safety scan is busy."),
+    ],
+)
+def test_arxiv_guardrail_errors_are_explained(monkeypatch, error, expected):
+    from backend.guardrails import GuardrailError, UploadBlockedError
+
+    exc = (
+        UploadBlockedError(
+            "This document looks like it contains instructions aimed at the "
+            "assistant, so it was not added."
+        )
+        if error == "blocked"
+        else GuardrailError("Upload scan could not finish.")
+    )
+    monkeypatch.setattr(services, "load_arxiv", lambda _q: [])
+
+    def refuse(**_kwargs):
+        raise exc
+
+    monkeypatch.setattr(services, "add_paper", refuse)
+    notices = services.load_arxiv_paper("1706.03762", "session")
+    assert notices[0].level == "error"
+    assert notices[0].text.startswith(expected)
+    assert "could not finish" not in notices[0].text
+
+
+def test_url_load_reports_busy_safety_scan(monkeypatch):
+    from backend.guardrails import GuardrailError
+
+    settings = SimpleNamespace(max_urls_per_request=5)
+    monkeypatch.setattr(services, "parse_url_list", lambda _t, _s: ["https://example.org/a"])
+    monkeypatch.setattr(services, "load_webpage", lambda _u: [])
+
+    def busy(**_kwargs):
+        raise GuardrailError("Upload scan could not finish.")
+
+    monkeypatch.setattr(services, "add_paper", busy)
+    notices = services.load_urls("https://example.org/a", "session", settings)
+    assert notices == [
+        services.Notice(
+            "error",
+            "Could not add https://example.org/a: the safety scan is busy. "
+            "Please try again in a minute.",
+        )
+    ]

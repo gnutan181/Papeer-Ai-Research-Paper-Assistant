@@ -15,6 +15,7 @@ from typing import Literal
 from langchain_core.messages import AIMessage, HumanMessage
 
 from backend.config import Settings
+from backend.guardrails import GuardrailError, UploadBlockedError
 from backend.ingestion.indexing import index_uploaded_document
 from backend.ingestion.pipeline import ingest_upload, make_asset_store
 from backend.ingestion.validators import ValidationError, parse_url_list
@@ -44,6 +45,19 @@ CHAT_ERROR = "I could not answer that right now. Please try again."
 class Notice:
     level: Level
     text: str
+
+
+def _load_error(name: str, exc: Exception) -> str:
+    """A user-facing reason for a failed load, without internal details.
+
+    Same wording as app.py: uploads are scanned for prompt injection once, at
+    load time, so a busy or blocking scan is reported here.
+    """
+    if isinstance(exc, UploadBlockedError):
+        return f"Not added {name}: {exc}"
+    if isinstance(exc, GuardrailError):
+        return f"Could not add {name}: the safety scan is busy. Please try again in a minute."
+    return f"Could not process {name}."
 
 
 def cleanup_expired(settings: Settings) -> None:
@@ -102,9 +116,9 @@ def add_uploaded_file(
         return notices
     except ValidationError as exc:
         return [Notice("error", f"Could not process {filename}: {exc}")]
-    except Exception:
+    except Exception as exc:
         logger.exception("Upload processing failed for %s", filename)
-        return [Notice("error", f"Could not process {filename}.")]
+        return [Notice("error", _load_error(filename, exc))]
     finally:
         if temp_path:
             Path(temp_path).unlink(missing_ok=True)
@@ -133,9 +147,9 @@ def load_urls(text: str, session_id: str, settings: Settings) -> list[Notice]:
         except ValidationError as exc:
             logger.warning("Blocked URL load: %s", exc)
             notices.append(Notice("error", f"Blocked {url[:60]}: {exc}"))
-        except Exception:
+        except Exception as exc:
             logger.exception("Web page loading failed")
-            notices.append(Notice("error", f"Could not load {url[:60]}."))
+            notices.append(Notice("error", _load_error(url[:60], exc)))
     return notices
 
 
@@ -154,9 +168,17 @@ def load_arxiv_paper(query: str, session_id: str) -> list[Notice]:
             source_type="pdf",
         )
         return [Notice("success", f"{'Loaded' if inserted else 'Already loaded'}: {title}")]
+    except (GuardrailError, UploadBlockedError) as exc:
+        logger.warning("ArXiv paper not added (%s).", type(exc).__name__)
+        return [Notice("error", _load_error("that ArXiv paper", exc))]
     except Exception:
         logger.exception("ArXiv loading failed")
-        return [Notice("error", "Could not load that ArXiv paper.")]
+        return [
+            Notice(
+                "error",
+                "Could not load that ArXiv paper. Check the title or ID and try again.",
+            )
+        ]
 
 
 def answer_question(
