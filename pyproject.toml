@@ -30,6 +30,8 @@ dependencies = [
     "tavily-python>=0.7.27",
     "torchvision>=0.29.0",
     "nemoguardrails>=0.25,<0.26",
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.30,<1",
 ]
 
 [dependency-groups]
