@@ -171,6 +171,32 @@ Set `GROQ_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and `TAVILY_API_KEY` in
 credentials. For Cloudflare R2, set `ASSET_STORE=r2` plus every `R2_*` setting.
 The full variable list and safe defaults are in `.env.example`.
 
+### Next.js frontend (alternative to Streamlit)
+
+`frontend/` is a Next.js 15 version of the same UI. It talks to the FastAPI
+server in `backend/api.py`, which reuses the same graph, ingestion and
+guardrails. Run the two servers in separate terminals:
+
+```powershell
+# Terminal 1 - Python API (project root)
+uv run uvicorn backend.api:app --port 8000
+
+# Terminal 2 - web UI
+cd frontend
+npm install
+npm run dev
+```
+
+Open http://localhost:3000. Next.js forwards `/api/*` to
+`PAPEER_API_URL` (default `http://127.0.0.1:8000`), so the browser only ever
+talks to one origin and the session cookie stays httpOnly. Set
+`PAPEER_SECURE_COOKIES=true` when serving over HTTPS. Do not run `npm run
+build` while `npm run dev` is running: both write to `frontend/.next`.
+
+The per-answer Read Answer control is not ported yet; everything else
+(uploads, URLs, arXiv, chat, `/btw`, voice input with transcript review,
+Clear chat and Delete my documents) is.
+
 ### Streamlit Community Cloud
 
 1. Push this repository (without `.env`) and create an app pointed at `app.py`.
