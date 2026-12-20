@@ -28,15 +28,20 @@ class IngestionResult:
     document_id: str = ""
 
 
+def make_r2_store(settings: Settings) -> R2AssetStore:
+    return R2AssetStore(
+        settings.r2_endpoint_url,
+        settings.r2_access_key_id,
+        settings.r2_secret_access_key,
+        settings.r2_bucket_name,
+        settings.r2_public_base_url,
+    )
+
+
 def make_asset_store(settings: Settings) -> AssetStore:
-    if settings.asset_store == "r2" and settings.r2_is_configured:
-        return R2AssetStore(
-            settings.r2_endpoint_url,
-            settings.r2_access_key_id,
-            settings.r2_secret_access_key,
-            settings.r2_bucket_name,
-            settings.r2_public_base_url,
-        )
+    # load_settings() has already checked that every R2 value is present.
+    if settings.asset_store == "r2":
+        return make_r2_store(settings)
     return LocalAssetStore(settings.local_asset_dir)
 
 

@@ -17,6 +17,11 @@ from langchain_core.messages import AIMessage, HumanMessage
 from backend.config import Settings
 from backend.guardrails import GuardrailError, UploadBlockedError
 from backend.ingestion.indexing import index_uploaded_document
+from backend.ingestion.pdf_storage import (
+    delete_expired_pdfs,
+    delete_session_pdfs,
+    save_pdf,
+)
 from backend.ingestion.pipeline import ingest_upload, make_asset_store
 from backend.ingestion.validators import ValidationError, parse_url_list
 from backend.paper_loader import (
@@ -61,14 +66,16 @@ def _load_error(name: str, exc: Exception) -> str:
 
 
 def cleanup_expired(settings: Settings) -> None:
-    """Delete everything past its 24-hour retention (text, multimodal, images)."""
+    """Delete everything past its 24-hour retention (text, multimodal, images, PDFs)."""
     delete_expired_documents()
     MultimodalStore(settings).delete_expired(make_asset_store(settings))
+    delete_expired_pdfs(settings)
 
 
 def delete_session(session_id: str, settings: Settings) -> None:
     delete_session_documents(session_id)
     MultimodalStore(settings).delete_session(session_id, make_asset_store(settings))
+    delete_session_pdfs(session_id, settings)
 
 
 def document_titles(session_id: str) -> list[str] | None:
@@ -92,13 +99,14 @@ def add_uploaded_file(
             temp_path = temporary_file.name
         docs = load_document(temp_path)
         title = Path(filename).stem
+        document_id = document_id_for_bytes(data)
         set_document_title(docs, title)
         inserted, multimodal_warning = index_uploaded_document(
             docs=docs,
             elements=result.elements,
             asset_store=make_asset_store(settings),
             session_id=session_id,
-            document_id=document_id_for_bytes(data),
+            document_id=document_id,
             document_title=title,
             source_type=suffix.removeprefix("."),
             settings=settings,
@@ -113,6 +121,15 @@ def add_uploaded_file(
         notices += [Notice("warning", warning) for warning in result.warnings]
         if multimodal_warning:
             notices.append(Notice("warning", multimodal_warning))
+        if suffix == ".pdf":
+            try:
+                save_pdf(data, session_id, document_id, settings)
+            except Exception as exc:  # noqa: BLE001
+                # The paper is already searchable, so report this without failing.
+                logger.warning("PDF storage failed (%s)", type(exc).__name__)
+                notices.append(
+                    Notice("warning", "The original PDF could not be saved; questions still work.")
+                )
         return notices
     except ValidationError as exc:
         return [Notice("error", f"Could not process {filename}: {exc}")]

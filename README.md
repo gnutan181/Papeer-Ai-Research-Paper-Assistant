@@ -161,22 +161,29 @@ uv sync --group dev
 
 Set `GROQ_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and `TAVILY_API_KEY` in
 `.env`; never commit it. `ASSET_STORE=local` works without object-storage
-credentials. For Cloudflare R2, set `ASSET_STORE=r2` plus every `R2_*` setting.
+credentials; uploaded PDFs are then parsed and discarded.
+
+To keep uploaded PDFs (and figure images) in Cloudflare R2, create a private
+bucket and an API token with Object Read & Write on it, then set
+`ASSET_STORE=r2`, `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`,
+`R2_SECRET_ACCESS_KEY` and `R2_BUCKET_NAME`. PDFs are stored under
+`documents/`, removed by "Delete my documents", and deleted after 24 hours by
+the API's hourly cleanup. Add a one-day R2 lifecycle rule on `documents/` as a
+backstop for when the API is not running. The API refuses to serve requests if
+the R2 settings are incomplete.
 The full variable list and safe defaults are in `.env.example`.
 
 The UI is a Next.js 15 app in `frontend/`. It talks to the FastAPI server in
-`backend/api.py`, which runs the graph, ingestion and guardrails. Run the two
-servers in separate terminals:
+`backend/api.py`, which runs the graph, ingestion and guardrails. Start both
+with one command from the project root (Node.js is required):
 
 ```powershell
-# Terminal 1 - Python API (project root)
-uv run uvicorn backend.api:app --port 8000
-
-# Terminal 2 - web UI
-cd frontend
-npm install
-npm run dev
+uv run main.py
 ```
+
+Ctrl+C stops both. The first run installs the web packages. Use `--api-port`
+and `--web-port` to change the ports. To run them separately, use
+`uv run uvicorn backend.api:app --port 8000` and, in `frontend/`, `npm run dev`.
 
 Open http://localhost:3000. Next.js forwards `/api/*` to
 `PAPEER_API_URL` (default `http://127.0.0.1:8000`), so the browser only ever

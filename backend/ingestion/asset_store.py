@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -57,12 +59,23 @@ class R2AssetStore:
         public_base_url: str = "",
     ) -> None:
         import boto3
+        from botocore.config import Config
 
-        self.client = boto3.client(
+        self.client = boto3.session.Session().client(
             "s3",
             endpoint_url=endpoint_url,
             aws_access_key_id=access_key_id,
             aws_secret_access_key=secret_access_key,
+            region_name="auto",
+            config=Config(
+                signature_version="s3v4",
+                # R2 does not accept every checksum newer boto3 adds by default.
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+                connect_timeout=10,
+                read_timeout=60,
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
         )
         self.bucket, self.public_base_url = bucket, public_base_url.rstrip("/")
 
@@ -80,6 +93,15 @@ class R2AssetStore:
 
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=key)
+
+    def list_objects(self, prefix: str) -> Iterator[tuple[str, datetime]]:
+        """Every (key, last modified) under a prefix, across result pages."""
+        pages = self.client.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=prefix
+        )
+        for page in pages:
+            for item in page.get("Contents", []):
+                yield item["Key"], item["LastModified"]
 
     def get_access_url(self, key: str) -> str:
         if self.public_base_url:

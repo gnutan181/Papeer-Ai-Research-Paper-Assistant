@@ -15,8 +15,7 @@
   },
   "updateContentCommand": "pip3 install --user uv && uv sync --group dev && npm --prefix frontend ci",
   "postAttachCommand": {
-    "api": "uv run uvicorn backend.api:app --port 8000",
-    "web": "npm --prefix frontend run dev"
+    "server": "uv run main.py"
   },
   "portsAttributes": {
     "3000": { "label": "Application", "onAutoForward": "openPreview" }

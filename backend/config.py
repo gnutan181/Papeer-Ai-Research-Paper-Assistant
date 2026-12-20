@@ -93,13 +93,30 @@ class Settings:
     def max_audio_size_bytes(self) -> int:
         return self.max_audio_size_mb * 1024 * 1024
 
-    @property
-    def r2_is_configured(self) -> bool:
-        return bool(
-            self.r2_endpoint_url
-            and self.r2_access_key_id
-            and self.r2_secret_access_key
-            and self.r2_bucket_name
+
+def _check_storage(settings: Settings) -> None:
+    """Reject a partial R2 setup instead of quietly writing to local disk."""
+    if settings.asset_store not in {"local", "r2"}:
+        raise ConfigurationError("ASSET_STORE must be local or r2.")
+    if settings.asset_store == "local":
+        return
+    missing = [
+        name
+        for name, value in {
+            "R2_ENDPOINT_URL": settings.r2_endpoint_url,
+            "R2_ACCESS_KEY_ID": settings.r2_access_key_id,
+            "R2_SECRET_ACCESS_KEY": settings.r2_secret_access_key,
+            "R2_BUCKET_NAME": settings.r2_bucket_name,
+        }.items()
+        if not value
+    ]
+    if missing:
+        raise ConfigurationError("ASSET_STORE=r2 also needs: " + ", ".join(missing))
+    endpoint = urlparse(settings.r2_endpoint_url)
+    if endpoint.scheme != "https" or not endpoint.netloc or endpoint.path.strip("/"):
+        raise ConfigurationError(
+            "R2_ENDPOINT_URL must look like https://<account-id>.r2.cloudflarestorage.com "
+            "with no bucket name after it."
         )
 
 
@@ -124,7 +141,7 @@ def load_settings() -> Settings:
     if parsed.scheme != "https" or not parsed.netloc:
         raise ConfigurationError("QDRANT_URL must be a valid HTTPS URL.")
     try:
-        return Settings(
+        settings = Settings(
             **values,
             groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
             qdrant_collection=os.getenv(
@@ -177,3 +194,5 @@ def load_settings() -> Settings:
         )
     except (TypeError, ValueError) as exc:
         raise ConfigurationError("Invalid Papeer configuration value.") from exc
+    _check_storage(settings)
+    return settings
