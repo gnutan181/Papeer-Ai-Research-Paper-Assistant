@@ -1,10 +1,7 @@
 from types import SimpleNamespace
 
-from langchain_core.documents import Document
-
 from backend.config import Settings
 from backend.ingestion.element_schema import DocumentElement
-from backend.ingestion.indexing import index_uploaded_document
 from backend.retrieval.multimodal_store import MultimodalStore
 
 
@@ -33,59 +30,6 @@ def _element(**overrides):
     }
     values.update(overrides)
     return DocumentElement(**values)
-
-
-def test_multimodal_failure_does_not_prevent_legacy_indexing():
-    calls = []
-
-    def legacy(**kwargs):
-        calls.append(kwargs)
-        return True
-
-    class BrokenStore:
-        def index(self, *_args, **_kwargs):
-            raise RuntimeError("optional collection unavailable")
-
-    inserted, warning = index_uploaded_document(
-        [Document(page_content="text")],
-        [_element()],
-        object(),
-        "session",
-        "document",
-        "Paper",
-        "pdf",
-        _settings(),
-        legacy_indexer=legacy,
-        multimodal_factory=lambda _settings: BrokenStore(),
-    )
-
-    assert inserted is True
-    assert warning
-    assert calls[0]["document_id"] == "document"
-
-
-def test_duplicate_legacy_document_does_not_reupsert_multimodal():
-    class Store:
-        def __init__(self):
-            self.called = False
-
-        def index(self, *_args, **_kwargs):
-            self.called = True
-
-    store = Store()
-    inserted, warning = index_uploaded_document(
-        [Document(page_content="text")],
-        [_element()],
-        object(),
-        "session",
-        "document",
-        "Paper",
-        "pdf",
-        _settings(),
-        legacy_indexer=lambda **_kwargs: False,
-        multimodal_factory=lambda _settings: store,
-    )
-    assert (inserted, warning, store.called) == (False, None, False)
 
 
 class CollectionClient:

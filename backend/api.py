@@ -2,40 +2,59 @@
 
 Run with:  uvicorn backend.api:app --port 8000
 
-Each browser gets an anonymous session id in an httpOnly cookie: the id is
-never readable or settable by page JavaScript, and "Delete my documents"
-rotates it.
+Every route except /api/config and /api/health needs a Supabase access token.
+Adding a document only saves it and queues a job; backend/worker.py does the
+slow parsing and indexing, so no request waits for it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-import os
-import time
 import uuid
 from collections.abc import Iterator
-from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from functools import lru_cache
-from typing import Literal
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend import services
 from backend.audio.transcription import TranscriptionError, transcribe_audio
-from backend.config import ConfigurationError, Settings, load_settings
-from backend.ingestion.validators import ValidationError
+from backend.auth import current_user
+from backend.config import (
+    ConfigurationError,
+    ServerSettings,
+    Settings,
+    load_server_settings,
+    load_settings,
+)
+from backend.db import Document, SourceType, Status, get_session_factory
+from backend.documents import (
+    DocumentNotFoundError,
+    Documents,
+    LimitReachedError,
+    NewDocument,
+)
+from backend.ingestion.upload_storage import CONTENT_TYPES, delete_upload, save_upload
+from backend.ingestion.validators import (
+    ValidationError,
+    parse_url_list,
+    sanitize_filename,
+    validate_upload,
+)
 
 logger = logging.getLogger(__name__)
 
-SESSION_COOKIE = "papeer_session"
-SESSION_MAX_AGE = 24 * 60 * 60  # matches the 24-hour document retention
-CLEANUP_INTERVAL_SECONDS = 60 * 60
 MAX_QUESTION_CHARS = 4_000
 MAX_HISTORY_MESSAGES = 50
+# Other requests are small; only a file or a recording may use the full size.
+BODY_OVERHEAD_BYTES = 1024 * 1024
 UNAVAILABLE = "Papeer is temporarily unavailable. Please try again later."
 
 
@@ -45,90 +64,79 @@ def get_settings() -> Settings:
 
 
 @lru_cache(maxsize=1)
+def get_server_settings() -> ServerSettings:
+    return load_server_settings()
+
+
+@lru_cache(maxsize=1)
+def get_documents() -> Documents:
+    return Documents(get_session_factory())
+
+
+@lru_cache(maxsize=1)
 def get_graph():
     from backend.rag_graph import build_graph
 
     return build_graph()
 
 
-def _settings_or_503() -> Settings:
-    try:
-        return get_settings()
-    except ConfigurationError:
-        # Configuration details go only to server logs, never to the client.
-        logger.exception("Papeer configuration validation failed")
-        raise HTTPException(status_code=503, detail=UNAVAILABLE) from None
+def send_job(name: Literal["ingest", "erase"], document_id: uuid.UUID) -> None:
+    from backend import worker
+
+    worker.send(getattr(worker, name), document_id)
 
 
-async def _cleanup_loop() -> None:
-    """Hourly retention cleanup."""
-    while True:
-        try:
-            await asyncio.to_thread(services.cleanup_expired, get_settings())
-        except Exception:
-            # A failed cleanup must not stop the app or users deleting their data.
-            logger.exception("Document expiry cleanup failed")
-        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+class BodyLimit:
+    """Stops reading a request that is too large. FastAPI reads a body before it
+    checks who sent it, so without this anyone could fill the disk."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        received = 0
+
+        async def limited() -> Message:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > BODY_OVERHEAD_BYTES:  # settings are only needed for large bodies
+                settings = get_settings()
+                largest = max(settings.max_file_size_bytes, settings.max_audio_size_bytes)
+                if received > largest + BODY_OVERHEAD_BYTES:
+                    raise HTTPException(413, "The request is too large.")
+            return message
+
+        await self.app(scope, limited, send)
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    task = asyncio.create_task(_cleanup_loop())
-    try:
-        yield
-    finally:
-        task.cancel()
+app = FastAPI(title="Papeer API", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodyLimit)
 
-
-app = FastAPI(title="Papeer API", lifespan=lifespan, docs_url=None, redoc_url=None)
-
-
-# ── Session ───────────────────────────────────────────────────────────────────
-
-
-def _valid_session_id(value: str | None) -> str | None:
-    try:
-        return str(uuid.UUID(value)) if value else None
-    except ValueError:
-        return None
-
-
-def _set_session_cookie(response: Response, session_id: str) -> None:
-    response.set_cookie(
-        SESSION_COOKIE,
-        session_id,
-        max_age=SESSION_MAX_AGE,
-        httponly=True,
-        samesite="lax",
-        secure=os.getenv("PAPEER_SECURE_COOKIES", "false").lower() == "true",
-        path="/",
-    )
-
-
-def session_id(request: Request, response: Response) -> str:
-    """The caller's anonymous session id, issuing a new one when missing."""
-    existing = _valid_session_id(request.cookies.get(SESSION_COOKIE))
-    if existing:
-        return existing
-    new_id = str(uuid.uuid4())
-    _set_session_cookie(response, new_id)
-    return new_id
+User = Annotated[uuid.UUID, Depends(current_user)]
 
 
 # ── Schemas ───────────────────────────────────────────────────────────────────
 
 
-class NoticeOut(BaseModel):
-    level: Literal["success", "info", "warning", "error"]
-    text: str
+class DocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    title: str
+    source_type: SourceType
+    status: Status
+    error_message: str | None
+    warnings: list[str]
+    created_at: datetime
 
 
-class NoticesOut(BaseModel):
-    notices: list[NoticeOut]
-
-
-def _notices(items: list[services.Notice]) -> NoticesOut:
-    return NoticesOut(notices=[NoticeOut(**asdict(item)) for item in items])
+class AddedOut(BaseModel):
+    document: DocumentOut
+    created: bool  # False when the user already had this document
 
 
 class UrlsIn(BaseModel):
@@ -153,14 +161,21 @@ class BtwIn(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
 
 
-# ── Routes ────────────────────────────────────────────────────────────────────
+# ── Public ────────────────────────────────────────────────────────────────────
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"status": "ok"}
 
 
 @app.get("/api/config")
-def config(response: Response, request: Request) -> dict:
-    settings = _settings_or_503()
-    session_id(request, response)  # issue the session cookie on first load
+def config() -> dict:
+    """What the page needs before sign-in. Contains no secrets."""
+    settings, server = get_settings(), get_server_settings()
     return {
+        "supabase_url": server.supabase_url,
+        "supabase_publishable_key": server.supabase_publishable_key,
         "enable_audio_input": settings.enable_audio_input,
         "max_file_size_mb": settings.max_file_size_mb,
         "max_audio_size_mb": settings.max_audio_size_mb,
@@ -168,144 +183,124 @@ def config(response: Response, request: Request) -> dict:
     }
 
 
+# ── Documents ─────────────────────────────────────────────────────────────────
+
+
+def _add(user: uuid.UUID, new: NewDocument) -> tuple[Document, bool]:
+    limits = get_server_settings()
+    document, created = get_documents().create(
+        user, new, limits.max_documents_per_user, limits.max_active_jobs_per_user
+    )
+    if created:
+        send_job("ingest", document.id)
+    return document, created
+
+
+def _added(document: Document, created: bool) -> AddedOut:
+    return AddedOut(document=DocumentOut.model_validate(document), created=created)
+
+
 @app.get("/api/documents")
-def documents(sid: str = Depends(session_id)) -> dict:
-    _settings_or_503()
-    return {"titles": services.document_titles(sid)}
+def list_documents(user: User) -> list[DocumentOut]:
+    return [DocumentOut.model_validate(item) for item in get_documents().list(user)]
 
 
-@dataclass
-class UploadJob:
-    """A file upload being parsed in the background.
+@app.post("/api/documents/files", status_code=202)
+def add_file(user: User, file: Annotated[UploadFile, File()]) -> AddedOut:
+    """Store one file and queue it for processing."""
+    settings = get_settings()
+    data = file.file.read(settings.max_file_size_bytes + 1)
+    validate_upload(file.filename or "", data, settings)
+    name = sanitize_filename(file.filename or "")
+    path = PurePosixPath(name)
+    if path.suffix.lower() not in CONTENT_TYPES:
+        raise ValidationError("Only PDF, text, and Markdown files are supported.")
+    fingerprint = hashlib.sha256(data).hexdigest()
+    if existing := get_documents().find(user, fingerprint):
+        return _added(existing, False)
 
-    PDF parsing (Docling layout, tables, OCR) can take several minutes, longer
-    than a proxied request may stay open, so the upload route returns a job id
-    at once and the browser polls GET /api/documents/jobs/{id} for the result.
-    """
-
-    session_id: str
-    done: bool = False
-    notices: list[services.Notice] = field(default_factory=list)
-    finished_at: float | None = None
-    task: asyncio.Task | None = None
-
-
-_upload_jobs: dict[str, UploadJob] = {}
-FINISHED_JOB_TTL_SECONDS = 60 * 60
-MAX_RUNNING_JOBS_PER_SESSION = 3
-
-
-def _prune_upload_jobs() -> None:
-    cutoff = time.monotonic() - FINISHED_JOB_TTL_SECONDS
-    for job_id in [
-        key
-        for key, job in _upload_jobs.items()
-        if job.finished_at is not None and job.finished_at < cutoff
-    ]:
-        del _upload_jobs[job_id]
-
-
-async def _run_upload_job(
-    job: UploadJob, files: list[tuple[str, bytes]], settings: Settings
-) -> None:
+    document_id = uuid.uuid4()
+    key = save_upload(data, user, document_id, name, settings)
+    created = False
     try:
-        for name, data in files:
-            job.notices += await asyncio.to_thread(
-                services.add_uploaded_file, name, data, job.session_id, settings
-            )
-    except Exception:
-        logger.exception("Upload job failed")
-        job.notices.append(services.Notice("error", "Could not process the upload."))
-    finally:
-        job.done = True
-        job.finished_at = time.monotonic()
-        job.task = None
-
-
-@app.post("/api/documents/files")
-async def upload_files(
-    files: list[UploadFile] = File(...), sid: str = Depends(session_id)
-) -> dict:
-    settings = _settings_or_503()
-    _prune_upload_jobs()
-    running = sum(1 for job in _upload_jobs.values() if job.session_id == sid and not job.done)
-    if running >= MAX_RUNNING_JOBS_PER_SESSION:
-        raise HTTPException(
-            status_code=429,
-            detail="Please wait for your current uploads to finish processing.",
+        document, created = _add(
+            user,
+            NewDocument(SourceType.UPLOAD, name, fingerprint, path.stem, key, document_id),
         )
-    job = UploadJob(session_id=sid)
-    accepted: list[tuple[str, bytes]] = []
-    for upload in files:
-        name = upload.filename or "upload"
-        # Read at most one byte past the limit so oversized files are cheap to reject.
-        data = await upload.read(settings.max_file_size_bytes + 1)
-        if len(data) > settings.max_file_size_bytes:
-            job.notices.append(
-                services.Notice(
-                    "error",
-                    f"Could not process {name}: files must be "
-                    f"{settings.max_file_size_mb} MB or smaller.",
-                )
-            )
-            continue
-        accepted.append((name, data))
-    job_id = str(uuid.uuid4())
-    _upload_jobs[job_id] = job
-    # Keep a reference so the task is not garbage-collected mid-run.
-    job.task = asyncio.create_task(_run_upload_job(job, accepted, settings))
-    return {"job_id": job_id}
+    finally:
+        if not created:  # a limit was reached, or the same file arrived twice
+            delete_upload(key, settings)
+    return _added(document, created)
 
 
-@app.get("/api/documents/jobs/{job_id}")
-def upload_job(job_id: str, sid: str = Depends(session_id)) -> dict:
-    job = _upload_jobs.get(job_id)
-    # Another session's job id is reported exactly like an unknown one.
-    if job is None or job.session_id != sid:
-        raise HTTPException(status_code=404, detail="Upload not found.")
-    return {"done": job.done, **_notices(job.notices).model_dump()}
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
-@app.post("/api/documents/urls", response_model=NoticesOut)
-def load_urls(body: UrlsIn, sid: str = Depends(session_id)) -> NoticesOut:
-    return _notices(services.load_urls(body.text, sid, _settings_or_503()))
+@app.post("/api/documents/urls", status_code=202)
+def add_urls(body: UrlsIn, user: User) -> list[AddedOut]:
+    urls = parse_url_list(body.text, get_settings())
+    if not urls:
+        raise ValidationError("Enter at least one URL.")
+    if bad := next((url for url in urls if not url.startswith("https://")), None):
+        raise ValidationError(f"Only public HTTPS URLs are allowed: {bad[:60]}")
+    # The worker checks where each host really points, right before fetching.
+    return [
+        _added(*_add(user, NewDocument(SourceType.URL, url, _digest(url), url))) for url in urls
+    ]
 
 
-@app.post("/api/documents/arxiv", response_model=NoticesOut)
-def load_arxiv(body: ArxivIn, sid: str = Depends(session_id)) -> NoticesOut:
-    _settings_or_503()
-    return _notices(services.load_arxiv_paper(body.query, sid))
+@app.post("/api/documents/arxiv", status_code=202)
+def add_arxiv(body: ArxivIn, user: User) -> AddedOut:
+    query = " ".join(body.query.split())
+    if not query:
+        raise ValidationError("Enter a paper title or ArXiv ID.")
+    fingerprint = _digest(f"arxiv:{query.lower()}")
+    return _added(
+        *_add(user, NewDocument(SourceType.ARXIV, query, fingerprint, f"arXiv: {query}"))
+    )
+
+
+@app.post("/api/documents/{document_id}/retry", status_code=202)
+def retry_document(document_id: uuid.UUID, user: User) -> DocumentOut:
+    document = get_documents().retry(
+        user, document_id, get_server_settings().max_active_jobs_per_user
+    )
+    if document.status == Status.QUEUED:
+        send_job("ingest", document.id)
+    return DocumentOut.model_validate(document)
+
+
+@app.delete("/api/documents/{document_id}", status_code=204)
+def delete_one(document_id: uuid.UUID, user: User) -> None:
+    for item in get_documents().mark_deleting(user, document_id):
+        send_job("erase", item)
 
 
 @app.delete("/api/documents")
-def delete_documents(
-    request: Request, response: Response, sid: str = Depends(session_id)
-) -> dict:
-    settings = _settings_or_503()
-    try:
-        services.delete_session(sid, settings)
-    except Exception:
-        logger.exception("Unable to delete session documents")
-        raise HTTPException(
-            status_code=502,
-            detail="We could not delete your documents right now. Please try again.",
-        ) from None
-    # A fresh id prevents any late request from reusing deleted vectors.
-    _set_session_cookie(response, str(uuid.uuid4()))
-    return {"message": "Your uploaded documents were deleted."}
+def delete_all(user: User) -> dict:
+    ids = get_documents().mark_deleting(user)
+    for item in ids:
+        send_job("erase", item)
+    return {"deleted": len(ids)}
+
+
+# ── Questions ─────────────────────────────────────────────────────────────────
 
 
 @app.post("/api/chat")
-def chat(body: ChatIn, sid: str = Depends(session_id)) -> dict:
-    _settings_or_503()
+def chat(body: ChatIn, user: User) -> dict:
+    ready = get_documents().ready_titles(user)
     history = [item.model_dump() for item in body.history]
-    answer = services.answer_question(get_graph(), body.message.strip(), history, sid)
+    answer = services.answer_question(
+        get_graph(), body.message.strip(), history, str(user), ready
+    )
     return {"answer": answer, "error": answer == services.CHAT_ERROR}
 
 
 @app.post("/api/btw")
-def btw(body: BtwIn, _sid: str = Depends(session_id)) -> StreamingResponse:
-    _settings_or_503()
+def btw(body: BtwIn, _user: User) -> StreamingResponse:
+    get_settings()
     from backend.btw_handler import handle_btw
 
     def stream() -> Iterator[str]:
@@ -324,11 +319,11 @@ def btw(body: BtwIn, _sid: str = Depends(session_id)) -> StreamingResponse:
 
 @app.post("/api/transcribe")
 async def transcribe(
-    audio: UploadFile = File(...),
-    accuracy: bool = Form(False),
-    _sid: str = Depends(session_id),
+    _user: User,
+    audio: Annotated[UploadFile, File()],
+    accuracy: Annotated[bool, Form()] = False,
 ) -> dict:
-    settings = _settings_or_503()
+    settings = get_settings()
     if not settings.enable_audio_input:
         raise HTTPException(status_code=404, detail="Audio input is disabled.")
     data = await audio.read(settings.max_audio_size_bytes + 1)
@@ -346,12 +341,32 @@ async def transcribe(
     return {"text": transcript.text}
 
 
-@app.get("/api/health")
-def health() -> dict:
-    return {"status": "ok"}
+# ── Errors ────────────────────────────────────────────────────────────────────
+
+
+@app.exception_handler(ValidationError)
+async def invalid(_request: Request, exc: ValidationError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@app.exception_handler(LimitReachedError)
+async def limit_reached(_request: Request, exc: LimitReachedError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=429)
+
+
+@app.exception_handler(DocumentNotFoundError)
+async def not_found(_request: Request, _exc: DocumentNotFoundError) -> JSONResponse:
+    return JSONResponse({"detail": "Document not found."}, status_code=404)
+
+
+@app.exception_handler(ConfigurationError)
+async def misconfigured(_request: Request, exc: ConfigurationError) -> JSONResponse:
+    # Configuration details go only to server logs, never to the client.
+    logger.error("Papeer configuration is invalid: %s", exc)
+    return JSONResponse({"detail": UNAVAILABLE}, status_code=503)
 
 
 @app.exception_handler(Exception)
 async def unhandled(_request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Unhandled API error", exc_info=exc)
+    logger.error("Unhandled API error", exc_info=exc)
     return JSONResponse({"detail": UNAVAILABLE}, status_code=500)
