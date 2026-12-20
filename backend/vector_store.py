@@ -14,7 +14,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -92,6 +92,7 @@ def _upsert_batch_with_retry(
     collection_name: str,
     points: list[PointStruct],
     batch_number: int,
+    ensure_owned: Callable[[], None] | None = None,
 ) -> None:
     """Retry only transient Qdrant transport failures.
 
@@ -99,6 +100,8 @@ def _upsert_batch_with_retry(
     uncertain disconnect overwrites the same points instead of duplicating them.
     """
     for attempt in range(1, UPSERT_MAX_ATTEMPTS + 1):
+        if ensure_owned:
+            ensure_owned()
         try:
             _get_client().upsert(
                 collection_name=collection_name,
@@ -270,36 +273,41 @@ def delete_document(session_id: str, document_id: str) -> None:
     )
 
 
-def replace_paper(
+def index_version(
     docs: list[Document],
+    vectors: Sequence[Sequence[float]],
     session_id: str,
     document_id: str,
     document_title: str,
     source_type: str,
-    before_write: Callable[[], None],
-) -> int:
-    """Index a document from scratch and return its chunk count.
+    ensure_owned: Callable[[], None],
+    on_progress: Callable[[int, int], None],
+) -> None:
+    """Store a document version from its chunks and their embeddings.
 
-    Unlike add_paper(), existing chunks are not taken as proof of a finished
-    document: they may come from a worker that crashed halfway. ``before_write``
-    runs before every change and raises when this worker must stop.
+    Every document carries its original ``chunk_index``, so a repeated run
+    writes the same point ids. ``ensure_owned`` runs before each request,
+    including retries, and raises when this worker must stop.
     """
     _ensure_collection()
-
-    def clear_then_check() -> None:
-        before_write()
-        delete_document(session_id, document_id)
-
-    return _index_chunks(
-        docs,
-        session_id,
-        document_id,
-        document_title,
-        source_type,
-        expires_at=NEVER_EXPIRES,
-        before_first_write=clear_then_check,
-        before_write=before_write,
+    ensure_owned()
+    delete_document(session_id, document_id)
+    points = _points(
+        docs, vectors, session_id, document_id, document_title, source_type, NEVER_EXPIRES
     )
+    _upsert(points, ensure_owned, on_progress)
+
+
+def count_chunks(session_id: str, document_id: str) -> int:
+    return (
+        _get_client()
+        .count(_collection_name(), count_filter=_document_filter(session_id, document_id))
+        .count
+    )
+
+
+def embed_chunks(docs: list[Document]) -> list[list[float]]:
+    return _get_embeddings().embed_documents([_contextual_content(doc) for doc in docs])
 
 
 def _index_chunks(
@@ -309,18 +317,34 @@ def _index_chunks(
     document_title: str,
     source_type: str,
     expires_at: datetime,
-    before_first_write: Callable[[], None] | None = None,
-    before_write: Callable[[], None] | None = None,
-) -> int:
-    collection_name = _collection_name()
+) -> None:
     # Scan each page once here instead of on every question that retrieves it.
     docs = screen_documents_for_indexing(docs, _settings())
-
-    vectors = _get_embeddings().embed_documents(
-        [_contextual_content(document) for document in docs]
+    _upsert(
+        _points(
+            docs,
+            embed_chunks(docs),
+            session_id,
+            document_id,
+            document_title,
+            source_type,
+            expires_at,
+        )
     )
+
+
+def _points(
+    docs: list[Document],
+    vectors: Sequence[Sequence[float]],
+    session_id: str,
+    document_id: str,
+    document_title: str,
+    source_type: str,
+    expires_at: datetime,
+) -> list[PointStruct]:
     points = []
-    for chunk_index, (document, vector) in enumerate(zip(docs, vectors, strict=True)):
+    for position, (document, vector) in enumerate(zip(docs, vectors, strict=True)):
+        chunk_index = document.metadata.get("chunk_index", position)
         # A UUID5 gives retries a stable point ID without leaking the file hash.
         point_id = str(
             uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{document_id}:{chunk_index}")
@@ -346,20 +370,27 @@ def _index_chunks(
             SCANNED_AT_UPLOAD_KEY: is_prescanned(document),
         }
         points.append(PointStruct(id=point_id, vector=vector, payload=payload))
-    if before_first_write:
-        before_first_write()
+    return points
+
+
+def _upsert(
+    points: list[PointStruct],
+    ensure_owned: Callable[[], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> None:
     for batch_number, start in enumerate(
         range(0, len(points), UPSERT_BATCH_SIZE),
         start=1,
     ):
-        if before_write:
-            before_write()
+        batch = points[start : start + UPSERT_BATCH_SIZE]
         _upsert_batch_with_retry(
-            collection_name=collection_name,
-            points=points[start : start + UPSERT_BATCH_SIZE],
+            collection_name=_collection_name(),
+            points=batch,
             batch_number=batch_number,
+            ensure_owned=ensure_owned,
         )
-    return len(points)
+        if on_progress:
+            on_progress(start + len(batch), len(points))
 
 
 def list_papers(session_id: str) -> list[str]:

@@ -36,7 +36,11 @@ def _chunks(*texts):
 
 
 def _replace(document_id, *texts, check=lambda: None, user="user"):
-    return vector_store.replace_paper(_chunks(*texts), user, document_id, "T", "pdf", check)
+    vector_store.index_version(
+        _chunks(*texts), [[0.1] * vector_store.EMBEDDING_DIM] * len(texts),
+        user, document_id, "T", "pdf", check, lambda _done, _total: None,
+    )
+    return vector_store.count_chunks(user, document_id)
 
 
 def _count(client):

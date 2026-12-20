@@ -1,0 +1,626 @@
+"""Whole ingestions: success, crashes at every point, retries and cleanup."""
+
+import uuid
+
+import groq
+import httpx
+import pytest
+import redis
+from langchain_core.documents import Document as Chunk
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
+
+from backend import guardrails, providers, vector_store, worker
+from backend.db import Phase, Stage, Status
+from backend.ingestion.asset_store import LocalAssetStore
+from backend.ingestion.validators import ValidationError
+from backend.jobs import pipeline
+from backend.jobs.artifacts import Artifacts
+from backend.jobs.errors import JobError
+from backend.jobs.runner import JobRun
+from backend.jobs.store import ORPHAN_FILE_SECONDS, SETTLE_SECONDS, JobStore
+
+pytestmark = pytest.mark.integration
+LONG = b"\n\n".join(f"Paragraph {i}. ".encode() + b"words " * 150 for i in range(30))
+
+
+def _fails(monkeypatch, owner, name, error, times=1):
+    """Make a call raise ``error`` the first ``times`` times; returns a counter."""
+    original, calls = getattr(owner, name), []
+
+    def wrapped(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= times:
+            raise error
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, wrapped)
+    return calls
+
+
+def _http_error(status, headers=None):
+    return UnexpectedResponse(status, "reason", b"", httpx.Headers(headers or {}))
+
+
+def _completed(system, job, chunks=None):
+    done = system.job(job)
+    assert done.status == Status.COMPLETED, (done.error_code, done.error_message)
+    assert system.document(job).active_version == job.document_version
+    ids = [p.id for p in system.all_points()]
+    assert len(ids) == len(set(ids))
+    text_points = vector_store.count_chunks(
+        str(job.user_id), f"{job.document_id}:{job.document_version}"
+    )
+    assert text_points == done.chunk_count
+    if chunks:
+        assert done.chunk_count == chunks
+    return done
+
+
+# ── Success ───────────────────────────────────────────────────────────────────
+
+
+def test_a_document_goes_through_every_stage(system, user):
+    job = system.submit(user, LONG)
+    assert system.store.searchable(user) == {}
+    system.step()
+    assert system.job(job).phase == Phase.PUBLISH
+    assert system.store.searchable(user) == {}  # not before everything is stored
+    system.settle()
+    done = _completed(system, job)
+    assert done.chunk_count > 10 and done.attempt_count == 1
+    assert list(system.store.searchable(user).values()) == ["paper"]
+    stages = [e.stage for e in system.store.events(job.id) if e.action == "stage"]
+    assert stages == [stage.value for stage in Stage]
+    assert system.stored("artifacts") == []  # checkpoints are gone
+    assert len(system.stored("uploads")) == 1
+
+
+def test_repeated_messages_change_nothing(system, user):
+    job = system.submit(user, LONG)
+    seen = []
+    while system.dispatch():
+        seen.append(system.redis.pop(0))
+        system.deliver(seen[-1])
+    before = {point.id for point in system.all_points()}
+    for message in seen * 2:
+        system.deliver(message)
+    assert {point.id for point in system.all_points()} == before
+    _completed(system, job)
+
+
+# ── Crashes ───────────────────────────────────────────────────────────────────
+
+CRASHES = {
+    "while downloading": (LocalAssetStore, "download", False),
+    "while parsing": (pipeline, "ingest_upload", False),
+    "after the parse checkpoint": (Artifacts, "save_content", True),
+    "while embedding": (vector_store, "embed_chunks", False),
+    "before the next phase": (JobStore, "next_phase", False),
+    "after the next phase is committed": (JobStore, "next_phase", True),
+    "between vector batches": (vector_store, "_upsert_batch_with_retry", True),
+    "after vectors, before the commit": (JobStore, "complete", False),
+    "after the commit, before the acknowledgement": (JobStore, "complete", True),
+}
+
+
+@pytest.mark.parametrize("point", CRASHES)
+def test_a_killed_worker_is_recovered(system, user, crash, point):
+    owner, name, after = CRASHES[point]
+    job = system.submit(user, LONG)
+    crash(owner, name, after)
+    killed = None
+    for _ in range(2):
+        system.dispatch()
+        killed = system.redis.pop(0)
+        try:
+            system.deliver(killed)
+        except crash.Killed:
+            break
+    else:
+        raise AssertionError("the crash point was not reached")
+    system.deliver(killed)  # Redis delivers the unacknowledged message again
+    system.settle(skipping=130)
+    _completed(system, job)
+
+
+def test_the_dispatcher_takes_over_after_a_crash_without_redis_help(system, user, crash):
+    job = system.submit(user)
+    crash(pipeline, "ingest_upload")
+    with pytest.raises(crash.Killed):
+        system.step()
+    system.redis.clear()
+    assert system.store.recover().crashed == 0  # the lease still runs
+    system.settle(skipping=130)
+    assert _completed(system, job).attempt_count == 2
+
+
+# ── Checkpoints ───────────────────────────────────────────────────────────────
+
+
+def test_a_failed_embedding_does_not_parse_again(system, user, monkeypatch):
+    parses = _fails(monkeypatch, pipeline, "ingest_upload", None, times=0)
+    _fails(monkeypatch, vector_store, "embed_chunks", TimeoutError(), times=2)
+    job = system.submit(user, LONG)
+    system.settle(skipping=200)
+    assert _completed(system, job).attempt_count == 3
+    assert len(parses) == 1
+
+
+def test_a_failed_insert_does_not_embed_again(system, user, monkeypatch):
+    job = system.submit(user, LONG)
+    system.step()
+    embedded = system.embeddings.embedded
+    _fails(monkeypatch, vector_store, "index_version", _http_error(503), times=3)
+    system.settle(skipping=1000)
+    done = _completed(system, job)
+    assert embedded == system.embeddings.embedded == done.chunk_count
+
+
+def test_lost_or_damaged_checkpoints_are_made_again(system, user):
+    for damage in (lambda p: p.unlink(), lambda p: p.write_bytes(b"{broken")):
+        job = system.submit(user, LONG + uuid.uuid4().bytes.hex().encode())
+        system.step()
+        for path in system.files.root.glob("artifacts/**/*.*"):
+            damage(path)
+        system.settle(skipping=200)
+        assert _completed(system, job).attempt_count == 2
+
+
+# ── Retries ───────────────────────────────────────────────────────────────────
+
+
+def test_retry_after_is_respected_and_shared(system, user, monkeypatch):
+    _fails(monkeypatch, vector_store, "index_version", _http_error(429, {"retry-after": "400"}))
+    first, second = system.submit(user, b"one"), system.submit(uuid.uuid4(), b"two")
+    for _ in range(3):  # both prepared, then the first is told to wait
+        system.step()
+    waiting = system.job(first)
+    assert (waiting.status, waiting.error_code) == (Status.RETRYING, "rate_limited")
+    delay = (waiting.next_retry_at - waiting.heartbeat_at).total_seconds()
+    assert 399 < delay < 410
+    system.step()  # the other job finds the provider paused
+    deferred = system.job(second)
+    assert (deferred.status, deferred.error_code) == (Status.RETRYING, "provider_paused")
+    assert deferred.attempt_count == 1  # waiting is not an attempt
+    providers.get_redis().flushdb()  # the pause ends
+    system.settle(skipping=450)
+    _completed(system, first)
+    _completed(system, second)
+
+
+def test_endless_transient_errors_reach_the_dead_letter_list_and_can_be_replayed(
+    system, user, monkeypatch
+):
+    with monkeypatch.context() as patch:
+        _fails(patch, vector_store, "index_version", _http_error(500), times=999)
+        job = system.submit(user, LONG)
+        system.settle(skipping=1000)
+    dead = system.job(job)
+    assert dead.status == Status.DEAD_LETTERED
+    assert (dead.error_code, dead.failed_stage) == ("provider_unavailable", Stage.INDEXING)
+    assert dead.attempt_count == system.server.job_max_attempts
+    last = system.store.events(job.id)[-1]
+    assert last.detail == {"exception": "UnexpectedResponse", "provider": "qdrant"}
+    assert system.store.searchable(user) == {}
+
+    embedded = system.embeddings.embedded
+    providers.get_redis().flushdb()
+    system.store.retry(None, job.id, "admin:someone")
+    system.settle(skipping=100)
+    _completed(system, job)
+    assert system.embeddings.embedded == embedded  # it resumed from its checkpoint
+
+
+def test_the_total_deadline_ends_a_job(system, user, monkeypatch, limits):
+    limits(job_deadline_seconds=600)
+    _fails(
+        monkeypatch, vector_store, "index_version", _http_error(429, {"retry-after": "9000"}), 99
+    )
+    job = system.submit(user)
+    system.settle()
+    assert system.job(job).status == Status.DEAD_LETTERED  # no point in waiting
+    second = system.submit(uuid.uuid4())
+    system.step()
+    system.skip(700)
+    system.settle()
+    assert system.job(second).error_code == "deadline_exceeded"
+
+
+@pytest.mark.parametrize(
+    ("data", "name", "code"),
+    [
+        (b"%PDF-1.7 not really", "a.pdf", "corrupted_pdf"),
+        (b"\xff\xfe\xfa latin", "a.txt", "invalid_document"),
+        (b"   \n ", "a.txt", "no_text"),
+        (b"x" * (1024 * 1024 + 1), "a.txt", "file_too_large"),
+    ],
+    ids=["corrupted", "not-utf8", "empty", "too-large"],
+)
+def test_hopeless_files_fail_at_once(system, user, data, name, code):
+    job = system.submit(user, data, name)
+    system.settle()
+    failed = system.job(job)
+    assert (failed.status, failed.error_code) == (Status.FAILED, code)
+    assert failed.attempt_count == 1 and failed.error_message
+
+
+def test_long_and_locked_pdfs_are_refused(system, user):
+    import fitz
+
+    long, locked = fitz.open(), fitz.open()
+    for _ in range(system.settings.max_pdf_pages + 1):
+        long.new_page()
+    locked.new_page()
+    options = {"encryption": fitz.PDF_ENCRYPT_AES_256, "user_pw": "x", "owner_pw": "y"}
+    jobs = {
+        "too_many_pages": system.submit(user, long.tobytes(), "a.pdf"),
+        "encrypted_pdf": system.submit(user, locked.tobytes(**options), "b.pdf"),
+    }
+    system.settle()
+    for code, job in jobs.items():
+        assert system.job(job).error_code == code
+
+
+def test_a_missing_or_changed_file_is_not_retried(system, user):
+    gone, changed = system.submit(user, b"one"), system.submit(user, b"two")
+    system.files.delete(gone.file_key)
+    system.files.put(b"something else", changed.file_key)
+    system.settle()
+    assert system.job(gone).error_code == "file_missing"
+    assert system.job(changed).error_code == "file_damaged"
+
+
+def test_a_storage_outage_is_retried(system, user, monkeypatch):
+    _fails(monkeypatch, LocalAssetStore, "download", ConnectionError("secret"), times=2)
+    job = system.submit(user)
+    system.settle(skipping=100)
+    assert _completed(system, job).attempt_count == 3
+
+
+def test_a_partly_stored_document_is_noticed(system, user, monkeypatch):
+    original = vector_store.index_version
+
+    def loses_one(docs, vectors, *args):
+        original(docs, vectors, *args)
+        point = system.qdrant.scroll(system.settings.qdrant_collection, limit=1)[0][0]
+        system.qdrant.delete(system.settings.qdrant_collection, [point.id])
+        monkeypatch.setattr(vector_store, "index_version", original)
+
+    monkeypatch.setattr(vector_store, "index_version", loses_one)
+    job = system.submit(user, LONG)
+    for _ in range(2):
+        system.step()
+    assert system.job(job).error_code == "index_incomplete"
+    assert system.store.searchable(user) == {}
+    providers.get_redis().flushdb()
+    system.settle(skipping=100)
+    _completed(system, job)
+
+
+def test_redis_being_down_does_not_fail_a_running_job(system, user, monkeypatch):
+    def down():
+        raise redis.ConnectionError
+
+    job = system.submit(user)
+    monkeypatch.setattr(providers, "get_redis", down)
+    system.settle()
+    _completed(system, job)
+
+
+# ── Safety scan ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def scanner(system, monkeypatch):
+    """Guardrails on, with a fake classifier that flags the word EVIL."""
+    from dataclasses import replace
+
+    class Classifier:
+        last_error = None
+        scanned: list = []  # noqa: RUF012
+        errors: list = []  # noqa: RUF012
+
+    Classifier.scanned, Classifier.errors = [], []
+
+    def scan(docs, _settings):
+        if Classifier.errors:
+            Classifier.last_error = Classifier.errors.pop(0)
+            return guardrails.DocumentFilterResult([], [], error=True)
+        Classifier.scanned += docs
+        return guardrails.DocumentFilterResult([d for d in docs if "EVIL" not in d.page_content])
+
+    system.settings = replace(system.settings, guardrails_enabled=True)
+    monkeypatch.setattr(guardrails, "filter_untrusted_documents", scan)
+    monkeypatch.setattr(
+        guardrails, "get_guardrails", lambda _s: type("G", (), {"classifier": Classifier})
+    )
+    return Classifier
+
+
+def _pages(system, user, monkeypatch, count=10, evil=()):
+    texts = [f"page {i}" + (" EVIL" if i in evil else "") for i in range(count)]
+    monkeypatch.setattr(
+        pipeline, "load_document", lambda _p: [Chunk(page_content=t, metadata={}) for t in texts]
+    )
+    return system.submit(user)
+
+
+def test_pages_are_scanned_once_even_when_the_scan_is_interrupted(
+    system, user, scanner, monkeypatch
+):
+    job = _pages(system, user, monkeypatch)
+    response = httpx.Response(
+        429, headers={"retry-after": "77"}, request=httpx.Request("POST", "https://groq")
+    )
+    limited = groq.RateLimitError("text of the page", response=response, body=None)
+    original = Artifacts.save_scan
+
+    def then_fail(self, verdicts):
+        original(self, verdicts)
+        scanner.errors.append(limited)
+        monkeypatch.setattr(Artifacts, "save_scan", original)
+
+    monkeypatch.setattr(Artifacts, "save_scan", then_fail)
+    system.step()
+    system.step()
+    waiting = system.job(job)
+    assert (waiting.error_code, waiting.error_message) == (
+        "rate_limited", "A service is busy. We will try again.",
+    )
+    assert providers.paused_for("groq") > 60
+    providers.get_redis().flushdb()
+    system.settle(skipping=100)
+    _completed(system, job, chunks=10)
+    assert len(scanner.scanned) == 10
+
+
+def test_flagged_pages_are_left_out(system, user, scanner, monkeypatch):
+    job = _pages(system, user, monkeypatch, evil={2, 5})
+    system.settle()
+    done = _completed(system, job, chunks=8)
+    assert "left out" in done.warnings[0]
+    points = system.qdrant.scroll(system.settings.qdrant_collection, limit=100)[0]
+    assert {p.payload["chunk_index"] for p in points} == set(range(10)) - {2, 5}
+    assert all(p.payload[guardrails.SCANNED_AT_UPLOAD_KEY] for p in points)
+
+
+def test_a_fully_flagged_document_is_refused(system, user, scanner, monkeypatch):
+    job = _pages(system, user, monkeypatch, count=2, evil={0, 1})
+    system.settle()
+    assert system.job(job).error_code == "blocked_content"
+    assert system.all_points() == []
+
+
+# ── Web pages ─────────────────────────────────────────────────────────────────
+
+
+def test_a_web_page_error_is_classified(system, user, monkeypatch):
+    import requests
+
+    from backend.db import SourceType
+    from backend.jobs.store import NewSource
+
+    def load(url):
+        if "private" in url:
+            raise ValidationError("This address is not public.")
+        response = requests.Response()
+        response.status_code = int(url.rsplit("/", 1)[1])
+        raise requests.HTTPError("secret", response=response)
+
+    monkeypatch.setattr(pipeline, "load_webpage", load)
+    expected = {
+        "private": (Status.FAILED, "invalid_document"),
+        "404": (Status.FAILED, "source_not_found"),
+        "403": (Status.FAILED, "permission_denied"),
+        "503": (Status.RETRYING, "provider_unavailable"),
+    }
+    jobs = {
+        name: system.store.submit(
+            uuid.uuid4(),
+            NewSource(SourceType.URL, f"https://example.org/{name}", name, name),
+            "c",
+        )[0].job
+        for name in expected
+    }
+    system.settle()
+    for name, (status, code) in expected.items():
+        assert (system.job(jobs[name]).status, system.job(jobs[name]).error_code) == (status, code)
+
+
+# ── Cancelling, deleting and replacing ────────────────────────────────────────
+
+
+def _during(monkeypatch, owner, name, action):
+    """Run ``action`` once, just before a pipeline call."""
+    original, pending = getattr(owner, name), [action]
+
+    def wrapped(*args, **kwargs):
+        if pending:
+            pending.pop()()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, wrapped)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        (pipeline, "ingest_upload"),
+        (vector_store, "embed_chunks"),
+        (vector_store, "_upsert_batch_with_retry"),
+    ],
+)
+def test_cancelling_while_running_leaves_nothing_behind(system, user, monkeypatch, owner, name):
+    job = system.submit(user, LONG)
+    _during(monkeypatch, owner, name, lambda: system.store.cancel(user, job.id))
+    system.settle()
+    assert system.job(job).status == Status.CANCELLED
+    system.skip(SETTLE_SECONDS + 1)
+    system.settle()
+    assert system.all_points() == [] and system.stored("artifacts") == []
+    assert system.store.searchable(user) == {}
+    # The upload is kept, so the user can change their mind.
+    system.store.retry(user, job.id, "user")
+    system.settle()
+    _completed(system, job)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [(pipeline, "ingest_upload"), (vector_store, "_upsert_batch_with_retry")],
+)
+def test_deleting_while_running_removes_everything(system, user, monkeypatch, owner, name):
+    job = system.submit(user, LONG)
+    _during(monkeypatch, owner, name, lambda: system.store.delete_documents(user, "c"))
+    system.settle()
+    assert system.store.list(user) == []
+    assert system.document(job) is not None  # waits until the old worker must be done
+    system.skip(SETTLE_SECONDS + 1)
+    system.settle()
+    assert system.document(job) is None
+    assert system.all_points() == [] and system.stored() == []
+    system.deliver(_late(job))
+    assert system.all_points() == []
+
+
+def _late(job):
+    from backend.db import OutboxKind
+    from backend.jobs.store import Message
+
+    return Message(0, OutboxKind.INGEST, job.document_id, job.id, Phase.PREPARE, "late")
+
+
+def test_a_new_version_replaces_the_old_one_only_when_ready(system, user):
+    first = system.submit(user, LONG)
+    system.settle()
+    second = system.submit(user, LONG + b" more", document_id=first.document_id)
+    assert second.document_version == 2
+    system.step()
+    old_id = f"{first.document_id}:1"
+    assert [*system.store.searchable(user)] == [old_id]
+    system.settle()
+    _completed(system, second)
+    assert [*system.store.searchable(user)] == [f"{first.document_id}:2"]
+    assert system.points(first) == 0 and len(system.stored("uploads")) == 1
+
+
+def test_a_version_replaced_while_processing_never_becomes_active(system, user, monkeypatch):
+    first = system.submit(user, LONG)
+    made = []
+    _during(
+        monkeypatch, vector_store, "_upsert_batch_with_retry",
+        lambda: made.append(system.submit(user, b"newer text", document_id=first.document_id)),
+    )
+    system.settle()
+    system.skip(SETTLE_SECONDS + 1)
+    system.settle()
+    assert system.job(first).status == Status.CANCELLED
+    _completed(system, made[0])
+    assert system.points(first) == 0
+
+
+def test_a_failed_new_version_keeps_the_old_one(system, user):
+    first = system.submit(user, LONG)
+    system.settle()
+    second = system.submit(user, b"\xff\xfa", document_id=first.document_id)
+    system.settle()
+    assert system.job(second).status == Status.FAILED
+    assert [*system.store.searchable(user)] == [f"{first.document_id}:1"]
+
+
+def test_deleted_documents_can_be_added_again(system, user):
+    system.submit(user, LONG)
+    system.settle()
+    system.store.delete_documents(user, "c")
+    again = system.submit(user, LONG)  # before the first one is erased
+    system.settle()
+    _completed(system, again)
+    assert system.points(again) == len(system.all_points())
+
+
+def test_a_failed_cleanup_is_repeated(system, user, monkeypatch):
+    job = system.submit(user, LONG)
+    system.settle()
+    _fails(monkeypatch, pipeline, "erase_version", ConnectionError())
+    system.store.delete_documents(user, "c")
+    with pytest.raises(ConnectionError):
+        system.step()
+    assert system.document(job) is not None
+    system.skip(2000)
+    assert system.store.recover().cleanups == 1
+    system.settle()
+    assert system.document(job) is None and system.all_points() == []
+
+
+def test_orphaned_files_are_removed(system, user):
+    key = f"uploads/{user}/lost.txt"
+    system.store.record_file(key, user)
+    system.files.put(b"x", key)
+    kept = system.submit(user)
+    system.dispatcher._next_cleanup = float("inf")
+    system.dispatcher.clean_up()
+    assert key in system.stored()  # the request may still be running
+    system.skip(ORPHAN_FILE_SECONDS + 1)
+    system.dispatcher.clean_up()
+    assert system.stored("uploads") == [kept.file_key]
+
+
+# ── Stopping ──────────────────────────────────────────────────────────────────
+
+
+def test_a_stopping_worker_hands_its_job_over(system, user, monkeypatch):
+    _during(monkeypatch, vector_store, "embed_chunks", worker._stopping.set)
+    parses = _fails(monkeypatch, pipeline, "ingest_upload", None, times=0)
+    job = system.submit(user, LONG)
+    system.step()
+    released = system.job(job)
+    assert (released.status, released.error_code) == (Status.RETRYING, "worker_stopping")
+    worker._stopping.clear()
+    system.settle(skipping=5)
+    assert _completed(system, job).attempt_count == 1  # not the document's fault
+    assert len(parses) == 1
+
+
+def test_progress_is_visible_while_running(system, user, monkeypatch):
+    seen = []
+    original = JobRun.progress
+
+    def progress(self, done, total):
+        original(self, done, total)
+        job = system.job(self.job)
+        seen.append((job.stage, job.progress_done, job.progress_total))
+
+    monkeypatch.setattr(JobRun, "progress", progress)
+    job = system.submit(user, LONG)
+    system.settle()
+    total = system.job(job).chunk_count
+    assert (Stage.EMBEDDING, total, total) in seen and (Stage.INDEXING, total, total) in seen
+    assert all(done <= total for _, done, _ in seen)
+
+
+def test_unknown_errors_stay_private(system, user, monkeypatch):
+    _fails(monkeypatch, pipeline, "ingest_upload", RuntimeError("the secret text"), times=9)
+    job = system.submit(user)
+    system.settle(skipping=200)
+    dead = system.job(job)
+    assert (dead.status, dead.error_code) == (Status.DEAD_LETTERED, "internal_error")
+    stored = [dead.error_message, *(str(e.detail) for e in system.store.events(job.id))]
+    assert not any("secret" in value for value in stored)
+
+
+def test_jobs_errors_pass_through():
+    error = JobError("x", "y", transient=False)
+    assert pipeline.permanent("a", "b").transient is False and error.code == "x"
+
+
+def test_connection_resets_to_qdrant_check_ownership_again(system, user, monkeypatch):
+    """The retry loop inside one batch must stop for a cancelled job, too."""
+    job = system.submit(user)
+    system.step()
+    monkeypatch.setattr(vector_store.time, "sleep", lambda _s: system.store.cancel(user, job.id))
+    monkeypatch.setattr(vector_store, "_reset_client", lambda: None)
+    calls = _fails(
+        monkeypatch, system.qdrant, "upsert", ResponseHandlingException(OSError()), times=9
+    )
+    system.step()
+    assert len(calls) == 1 and system.job(job).status == Status.CANCELLED

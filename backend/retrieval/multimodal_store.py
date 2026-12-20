@@ -113,29 +113,12 @@ class MultimodalStore:
         document_title: str | None = None,
         source_type: str | None = None,
         expires_at: datetime | None = None,
+        embedded: tuple[dict[str, list[float]], dict[str, list[float]]] | None = None,
     ) -> None:
-        textable = [element for element in elements if element.searchable_text()]
-        texts = (
-            embed_texts([element.searchable_text() for element in textable])
-            if textable
-            else []
-        )
-        text_map = dict(zip((item.element_id for item in textable), texts, strict=True))
-        visual_map: dict[str, list[float]] = {}
-        if self.settings.enable_image_embeddings and asset_store:
-            visual_items = [item for item in elements if item.image_key]
-            if visual_items:
-                visual_map = dict(
-                    zip(
-                        (item.element_id for item in visual_items),
-                        embed_images(
-                            [asset_store.get(item.image_key) for item in visual_items]
-                        ),
-                        strict=True,
-                    )
-                )
+        """Store elements. ``embedded`` is an earlier result of embed()."""
+        text_map, visual_map = embedded or self.embed(elements, asset_store)
         self.ensure_collection(
-            len(texts[0]) if texts else None,
+            len(next(iter(text_map.values()))) if text_map else None,
             len(next(iter(visual_map.values()))) if visual_map else None,
         )
         # Same 24-hour retention as the text collection (vector_store.DOCUMENT_TTL).
@@ -164,6 +147,32 @@ class MultimodalStore:
             self.client.upsert(
                 self.settings.multimodal_collection, points=points, wait=True
             )
+
+    def embed(
+        self, elements: list[DocumentElement], asset_store: Any | None = None
+    ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+        """Text and image vectors by element id."""
+        textable = [element for element in elements if element.searchable_text()]
+        texts = (
+            embed_texts([element.searchable_text() for element in textable])
+            if textable
+            else []
+        )
+        text_map = dict(zip((item.element_id for item in textable), texts, strict=True))
+        visual_map: dict[str, list[float]] = {}
+        if self.settings.enable_image_embeddings and asset_store:
+            visual_items = [item for item in elements if item.image_key]
+            if visual_items:
+                visual_map = dict(
+                    zip(
+                        (item.element_id for item in visual_items),
+                        embed_images(
+                            [asset_store.get(item.image_key) for item in visual_items]
+                        ),
+                        strict=True,
+                    )
+                )
+        return text_map, visual_map
 
     def _metadata_filter(
         self, session_id: str, filters: dict[str, Any] | None = None

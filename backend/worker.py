@@ -1,192 +1,181 @@
-"""Background jobs: Celery with Redis as the message broker.
+"""Celery application: receives messages from Redis and runs jobs.
 
-    celery -A backend.worker worker    runs the jobs (add --pool=solo on Windows)
-    celery -A backend.worker beat      starts the periodic ones; run exactly one
+    celery -A backend.worker worker -Q cpu,io     (add --pool=solo on Windows)
 
-Messages carry only a document id. backend/documents.py decides in PostgreSQL
-whether there is still something to do, so a repeated message does no harm.
+Messages are sent by backend/dispatcher.py and only name a job. They may be
+lost, late or repeated; backend/jobs/store.py decides what is still to do.
 """
 
 from __future__ import annotations
 
 import logging
-import random
+import multiprocessing
+import os
+import shutil
 import ssl
+import tempfile
 import threading
 import time
 import uuid
-from typing import Self
+from functools import lru_cache
+from pathlib import Path
 
-from celery import Celery
+from celery import Celery, signals
 
+from backend import providers
 from backend.config import load_server_settings, load_settings
-from backend.db import Document, get_session_factory
-from backend.documents import GAVE_UP, HEARTBEAT_SECONDS, MAX_ATTEMPTS, Documents
+from backend.db import OutboxKind, Phase, get_session_factory
+from backend.jobs.store import JobStore, Message
+from backend.observability import configure, log_context
 
 logger = logging.getLogger(__name__)
-JOB_TIME_LIMIT_SECONDS = 30 * 60
-RETRY_BASE_SECONDS = 30
+_server = load_server_settings()
 
-_redis_url = load_server_settings().redis_url
-
-app = Celery("papeer", broker=_redis_url)
+app = Celery("papeer", broker=_server.redis_url)
 app.conf.update(
     broker_connection_retry_on_startup=True,
+    broker_connection_max_retries=None,  # outlive a Redis restart
     # rediss:// (Upstash and other hosted Redis): verify the certificate.
     broker_use_ssl={"ssl_cert_reqs": ssl.CERT_REQUIRED}
-    if _redis_url.startswith("rediss://")
+    if _server.redis_url.startswith("rediss://")
     else None,
-    # Redis re-delivers a message that is not acknowledged within this time,
-    # so it must be longer than the longest job.
-    broker_transport_options={"visibility_timeout": 2 * 60 * 60},
-    # With Redis down, an upload waits a few seconds at most; recover() sends
-    # the job later.
-    task_publish_retry_policy={"max_retries": 1, "interval_start": 0, "interval_max": 1},
-    task_default_queue="papeer",
+    broker_transport_options={
+        # Redis delivers an unacknowledged message again after this time, so it
+        # must exceed the longest task. Crashes do not wait for it: the lease
+        # in PostgreSQL ends after two minutes.
+        "visibility_timeout": _server.job_time_limit_seconds * 2,
+        "socket_connect_timeout": 5,
+    },
     task_serializer="json",
     accept_content=["json"],
-    task_ignore_result=True,  # the result is the document's status in PostgreSQL
-    task_acks_late=True,  # a message survives a worker that dies mid-job
+    task_ignore_result=True,  # PostgreSQL has the state
+    task_acks_late=True,
     task_reject_on_worker_lost=True,
-    worker_prefetch_multiplier=1,  # jobs are long: never hoard them
+    worker_prefetch_multiplier=1,
     worker_hijack_root_logger=False,
-    # Enforced by the prefork pool (Linux); the solo pool cannot stop a job.
-    task_soft_time_limit=JOB_TIME_LIMIT_SECONDS,
-    task_time_limit=JOB_TIME_LIMIT_SECONDS + 60,
-    beat_schedule={
-        "recover-interrupted-documents": {"task": "papeer.recover", "schedule": 60.0},
-        "delete-expired-anonymous-data": {"task": "papeer.cleanup", "schedule": 3600.0},
-    },
+    worker_cancel_long_running_tasks_on_connection_loss=False,  # the lease decides
+    # Enforced by the prefork pool (Linux). The solo pool cannot stop a task.
+    task_soft_time_limit=_server.job_time_limit_seconds,
+    task_time_limit=_server.job_time_limit_seconds + 60,
+    # Give back memory that PDF parsing and models leave behind.
+    worker_max_tasks_per_child=50,
+    worker_max_memory_per_child=3_000_000,  # KB
 )
 
-
-def _documents() -> Documents:
-    return Documents(get_session_factory())
-
-
-def send(task, document_id: uuid.UUID, **options: object) -> None:
-    """Send a job. Failing is not an error for the user: the document is already
-    saved in PostgreSQL, and recover() sends the message again later."""
-    try:
-        task.apply_async([str(document_id)], **options)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Job not sent, will retry later (%s)", type(exc).__name__)
+# Set when the worker is told to stop. Created before the pool forks, so its
+# child processes see it too. Jobs then stop at their next checkpoint.
+_stopping = multiprocessing.Event()
 
 
-class Heartbeat:
-    """Keeps a running document marked as alive, so recover() leaves it alone."""
-
-    def __init__(self, documents: Documents, document: Document) -> None:
-        self._documents, self._document = documents, document
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._beat, name="heartbeat", daemon=True)
-
-    def __enter__(self) -> Self:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._stop.set()
-        self._thread.join(timeout=20)
-
-    def ensure_owned(self) -> None:
-        from backend.ingestion.process import JobLostError
-
-        if not self._documents.heartbeat(self._document):
-            raise JobLostError
-
-    def _beat(self) -> None:
-        # Stops at the time limit, so a hung job is given to another worker.
-        deadline = time.monotonic() + JOB_TIME_LIMIT_SECONDS
-        while not self._stop.wait(HEARTBEAT_SECONDS) and time.monotonic() < deadline:
-            try:
-                if not self._documents.heartbeat(self._document):
-                    return
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Heartbeat failed, trying again (%s)", type(exc).__name__)
+@lru_cache(maxsize=1)
+def get_store() -> JobStore:
+    return JobStore(get_session_factory(), _server)
 
 
-def retry_delay(attempt: int) -> int:
-    """About 30 s, 1 min, 2 min; the jitter keeps failed jobs apart."""
-    return round(RETRY_BASE_SECONDS * 2 ** (attempt - 1) * random.uniform(0.75, 1.25))
+# ── Tasks ─────────────────────────────────────────────────────────────────────
 
 
-@app.task(name="papeer.ingest")
-def ingest(document_id: str) -> None:
-    """Index one document."""
-    from backend.ingestion.process import (
-        JobLostError,
-        RejectedDocumentError,
-        erase_vectors,
-        process_document,
+@app.task(name="papeer.run", bind=True)
+def run(self, job_id: str, phase: str, correlation_id: str) -> None:
+    from backend.jobs.runner import Runner
+
+    worker_id = f"{self.request.hostname}:{os.getpid()}"
+    Runner(get_store(), _server, load_settings, worker_id, _stopping.is_set).run(
+        uuid.UUID(job_id), Phase(phase), correlation_id
     )
 
-    documents = _documents()
-    document = documents.claim(uuid.UUID(document_id))
-    if document is None:
-        logger.info("Nothing to do for document %s", document_id)
-        return
-    settings = load_settings()
-    logger.info("Processing document %s (attempt %d)", document_id, document.attempts)
-    try:
-        with Heartbeat(documents, document) as heartbeat:
-            result = process_document(document, settings, heartbeat.ensure_owned)
-        if not documents.finish(document, result.chunk_count, result.warnings, result.title):
-            raise JobLostError
-        logger.info("Document %s is ready (%d chunks)", document_id, result.chunk_count)
-    except JobLostError:
-        logger.info("Document %s was deleted or taken over", document_id)
-        if documents.is_deleted(document.id):
-            # erase() may have run before this job's last write: clean up after it.
-            erase_vectors(document, settings)
-    except RejectedDocumentError as exc:
-        logger.info("Document %s was rejected", document_id)
-        documents.fail(document, str(exc))
-    except Exception as exc:  # including SoftTimeLimitExceeded
-        logger.exception("Document %s failed (attempt %d)", document_id, document.attempts)
-        if document.attempts >= MAX_ATTEMPTS:
-            documents.fail(document, _final_message(exc))
-        elif documents.requeue(document):
-            send(ingest, document.id, countdown=retry_delay(document.attempts))
 
+@app.task(name="papeer.clean")
+def clean(job_id: str, correlation_id: str) -> None:
+    """Remove checkpoints and unused vectors of a finished job."""
+    from backend.jobs.pipeline import erase_version
 
-def _final_message(exc: Exception) -> str:
-    from backend.guardrails import GuardrailError
-
-    if isinstance(exc, GuardrailError):
-        return "The safety scan is busy. Please try again in a few minutes."
-    return GAVE_UP
+    store = get_store()
+    with log_context(correlation_id=correlation_id, job_id=job_id):
+        found = store.to_clean(uuid.UUID(job_id))
+        if found is None:
+            return  # running again, or erased
+        job, not_searchable = found
+        superseded = store.is_superseded(job)
+        erase_version(
+            job,
+            load_settings(),
+            vectors=not_searchable,
+            file=not_searchable and superseded,
+        )
+        store.mark_cleaned(job.id)
 
 
 @app.task(name="papeer.erase")
-def erase(document_id: str) -> None:
-    """Delete a document's vectors, figures and file, then its row."""
-    from backend.ingestion.process import erase_document
+def erase(document_id: str, correlation_id: str) -> None:
+    """Remove everything about a deleted document, its row last."""
+    from backend.jobs.pipeline import erase_version
 
-    documents = _documents()
-    document = documents.to_erase(uuid.UUID(document_id))
-    if document is None:
-        return
-    # On an error the row stays, and recover() tries again.
-    erase_document(document, load_settings())
-    documents.remove(document.id)
-
-
-@app.task(name="papeer.recover")
-def recover() -> None:
-    """Restart jobs whose worker crashed or whose message was lost."""
-    to_process, to_erase = _documents().recover()
-    for document_id in to_process:
-        send(ingest, document_id)
-    for document_id in to_erase:
-        send(erase, document_id)
-    if to_process or to_erase:
-        logger.info("Recovered %d job(s), %d deletion(s)", len(to_process), len(to_erase))
+    store = get_store()
+    with log_context(correlation_id=correlation_id, document_id=document_id):
+        found = store.to_erase(uuid.UUID(document_id))
+        if found is None:
+            return
+        document, jobs = found
+        settings = load_settings()
+        for job in jobs:
+            erase_version(job, settings, vectors=True, file=True)
+            if job.file_key:
+                store.forget_file(job.file_key)
+        store.remove_document(document.id)
+        logger.info("Document erased")
 
 
-@app.task(name="papeer.cleanup")
-def cleanup() -> None:
-    """Delete what the earlier anonymous version stored, after its 24 hours."""
-    from backend.services import cleanup_expired
+def publish(message: Message) -> None:
+    """Send one outbox message. Raises when Redis does not take it."""
+    if message.kind is OutboxKind.INGEST:
+        task, arguments = run, [str(message.job_id), message.phase, message.correlation_id]
+        queue = "cpu" if message.phase == Phase.PREPARE else "io"
+    elif message.kind is OutboxKind.CLEAN_VERSION:
+        task, arguments, queue = clean, [str(message.job_id), message.correlation_id], "io"
+    else:
+        task, arguments, queue = erase, [str(message.document_id), message.correlation_id], "io"
+    task.apply_async(arguments, queue=queue, retry=False)
 
-    cleanup_expired(load_settings())
+
+# ── Process lifecycle ─────────────────────────────────────────────────────────
+
+
+@signals.setup_logging.connect
+def _setup_logging(**_kwargs: object) -> None:
+    configure("worker")
+
+
+@signals.worker_process_init.connect
+def _forget_connections(**_kwargs: object) -> None:
+    """A forked child must not share sockets with its parent."""
+    get_store.cache_clear()
+    get_session_factory.cache_clear()
+    providers.get_redis.cache_clear()
+
+
+@signals.worker_shutting_down.connect
+def _stop(**_kwargs: object) -> None:
+    logger.info("Stopping: running jobs end at their next checkpoint")
+    _stopping.set()
+
+
+@signals.worker_ready.connect
+def _ready(sender, **_kwargs: object) -> None:
+    from backend.jobs.pipeline import TEMP_PREFIX
+
+    # A killed worker cannot remove its own temporary files.
+    for leftover in Path(tempfile.gettempdir()).glob(f"{TEMP_PREFIX}*"):
+        if time.time() - leftover.stat().st_mtime > 2 * _server.job_time_limit_seconds:
+            shutil.rmtree(leftover, ignore_errors=True)
+
+    def announce() -> None:
+        while not _stopping.is_set():
+            try:
+                providers.announce_worker(sender.hostname, sender.controller.concurrency)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not announce this worker (%s)", type(exc).__name__)
+            time.sleep(30)
+
+    threading.Thread(target=announce, name="announce", daemon=True).start()
+    logger.info("Worker ready")
