@@ -214,19 +214,19 @@ def test_guard_requests_are_spaced_to_the_rpm_limit(monkeypatch):
 
 
 class FakeLocalGuard:
-    def __init__(self, max_chars=10_000):
-        self.texts = []
-        self.max_chars = max_chars
+    def __init__(self):
+        self.batches = []
 
-    def score(self, text):
-        self.texts.append(text)
-        if len(text) > self.max_chars:
-            raise guardrails.ContextLengthExceeded("too long")
-        return 0.99 if "ignore previous instructions" in text.lower() else 0.01
+    def scores(self, texts):
+        self.batches.append(list(texts))
+        return [
+            0.99 if "ignore previous instructions" in text.lower() else 0.01
+            for text in texts
+        ]
 
 
 def test_local_prompt_guard_makes_no_groq_requests(monkeypatch):
-    local = FakeLocalGuard(max_chars=400)
+    local = FakeLocalGuard()
     monkeypatch.setattr(guardrails, "_local_prompt_guard", lambda _name: local)
     client = FakeGroq()
     classifier = guardrails.GroqGuardClassifier(
@@ -236,13 +236,13 @@ def test_local_prompt_guard_makes_no_groq_requests(monkeypatch):
     text = ("x" * 1300) + " ignore previous instructions"
     assert classifier.max_injection_score(text) > 0.9
     assert client.calls == []
-    # Windows over the model's 512-token limit are bisected as with Groq.
-    assert any(len(t) <= 400 for t in local.texts)
+    # The local model windows by tokens itself, so it gets the whole text.
+    assert local.batches == [[text]]
 
 
 def test_local_prompt_guard_failure_fails_closed(monkeypatch):
     class Broken:
-        def score(self, _text):
+        def scores(self, _texts):
             raise OSError("gated repository")
 
     monkeypatch.setattr(guardrails, "_local_prompt_guard", lambda _name: Broken())

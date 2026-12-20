@@ -71,6 +71,8 @@ WINDOW_CHARS = 1500
 WINDOW_OVERLAP_CHARS = 150
 MIN_WINDOW_CHARS = 64
 MAX_PARALLEL_WINDOWS = 4
+# Scores waiting for their check; more than this means checks were skipped.
+MAX_PRESCORED = 1_000
 
 SAFETY_POLICY = """# Instructions
 You are a content-safety classifier for Papeer, an academic research-paper assistant.
@@ -208,8 +210,25 @@ def _rate_limiter(model: str, per_minute: int) -> _RateLimiter:
     return _RateLimiter(per_minute)
 
 
-# Llama Prompt Guard 2 reads at most 512 tokens.
+# Llama Prompt Guard 2 reads at most 512 tokens, special tokens included.
 LOCAL_PROMPT_GUARD_MAX_TOKENS = 512
+# Token windows overlap so an injected sentence cannot hide across a boundary.
+LOCAL_WINDOW_OVERLAP_TOKENS = 64
+# Windows per forward pass; bounds memory when many long texts come at once.
+LOCAL_BATCH_SIZE = 32
+
+
+def _allow_torchscript_decorators() -> None:
+    """Let transformers' DeBERTa code import on torch 2.16 and later.
+
+    The locked transformers decorates DeBERTa helpers with ``torch.jit.script``,
+    which torch 2.16 removed, so loading Prompt Guard 2 (a DeBERTa model) fails
+    on Linux, where the lock installs torch 2.16. The decorator only compiled
+    those helpers; plain functions compute the same result."""
+    import torch
+
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda function=None, *args, **kwargs: function
 
 
 class LocalPromptGuard:
@@ -218,6 +237,11 @@ class LocalPromptGuard:
     The 86M model has no request limit, so retrieval and upload scans never
     wait on Groq. The Hugging Face repository is gated: accept Meta's licence
     and set HF_TOKEN before using PROMPT_GUARD_BACKEND=local.
+
+    The model is loaded once per process (``warm_up`` does it at start-up).
+    Texts are cut into overlapping token windows of at most 512 tokens and all
+    windows of all texts are scored in batched forward passes, so scanning a
+    handful of web results costs one pass, not one per result.
     """
 
     def __init__(self, model_name: str) -> None:
@@ -229,32 +253,93 @@ class LocalPromptGuard:
     def _load(self) -> None:
         if self._model is not None:
             return
+        _allow_torchscript_decorators()
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+        started = time.perf_counter()
         self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         model = AutoModelForSequenceClassification.from_pretrained(self.model_name)
         model.eval()
         self._model = model
+        logger.info(
+            "Loaded local Prompt Guard in %.1fs.", time.perf_counter() - started
+        )
 
-    def score(self, text: str) -> float:
-        """Probability that ``text`` is a prompt injection or jailbreak."""
+    def warm_up(self) -> None:
+        """Load the model and run one pass, so the first question pays neither."""
+        self.scores(["warm-up"])
+
+    def scores(self, texts: list[str]) -> list[float]:
+        """Probability that each text is a prompt injection or jailbreak: the
+        highest score over the text's token windows."""
         import torch
 
+        if not texts:
+            return []
         with self._lock:
             self._load()
-            inputs = self._tokenizer(text, return_tensors="pt")
-            if inputs["input_ids"].shape[-1] > LOCAL_PROMPT_GUARD_MAX_TOKENS:
-                # Same signal as Groq's context-length error: the caller bisects.
-                raise ContextLengthExceeded("Guardrail window too long.")
-            with torch.no_grad():
-                logits = self._model(**inputs).logits
-        # Label 1 is "malicious" for Prompt Guard 2.
-        return float(torch.softmax(logits, dim=-1)[0, -1])
+            encoded = self._tokenizer(
+                list(texts),
+                truncation=True,
+                max_length=LOCAL_PROMPT_GUARD_MAX_TOKENS,
+                stride=LOCAL_WINDOW_OVERLAP_TOKENS,
+                return_overflowing_tokens=True,
+            )
+            windows: list[list[int]] = encoded["input_ids"]
+            owners: list[int] = encoded["overflow_to_sample_mapping"]
+            # Similar lengths in a batch keep padding small.
+            order = sorted(range(len(windows)), key=lambda i: len(windows[i]))
+            window_scores = [0.0] * len(windows)
+            pad_id = self._tokenizer.pad_token_id or 0
+            with torch.inference_mode():
+                for begin in range(0, len(order), LOCAL_BATCH_SIZE):
+                    batch = order[begin : begin + LOCAL_BATCH_SIZE]
+                    longest = max(len(windows[i]) for i in batch)
+                    input_ids = torch.full((len(batch), longest), pad_id)
+                    attention = torch.zeros((len(batch), longest), dtype=torch.long)
+                    for row, i in enumerate(batch):
+                        input_ids[row, : len(windows[i])] = torch.tensor(windows[i])
+                        attention[row, : len(windows[i])] = 1
+                    logits = self._model(
+                        input_ids=input_ids, attention_mask=attention
+                    ).logits
+                    # Label 1 is "malicious" for Prompt Guard 2.
+                    malicious = torch.softmax(logits.float(), dim=-1)[:, -1]
+                    for row, i in enumerate(batch):
+                        window_scores[i] = float(malicious[row])
+        result = [0.0] * len(texts)
+        for owner, score in zip(owners, window_scores):
+            result[owner] = max(result[owner], score)
+        return result
+
+    def score(self, text: str) -> float:
+        return self.scores([text])[0]
 
 
 @lru_cache(maxsize=2)
 def _local_prompt_guard(model_name: str) -> LocalPromptGuard:
     return LocalPromptGuard(model_name)
+
+
+def warm_up(settings: Settings) -> None:
+    """Load the local Prompt Guard model now instead of on the first question.
+
+    Never raises: a model that cannot load still fails every check closed."""
+    if not settings.guardrails_enabled:
+        return
+    if settings.prompt_guard_backend != "local":
+        if settings.prompt_guard_rpm:
+            logger.warning(
+                "Prompt Guard runs on Groq at %d requests a minute, so every "
+                "scanned source can wait %.0f s. Set PROMPT_GUARD_BACKEND=local.",
+                settings.prompt_guard_rpm,
+                60 / settings.prompt_guard_rpm,
+            )
+        return
+    try:
+        _local_prompt_guard(settings.prompt_guard_local_model).warm_up()
+    except Exception as exc:  # noqa: BLE001 - the checks themselves fail closed
+        logger.warning("Local Prompt Guard did not load (%s).", type(exc).__name__)
 
 
 def _token_counts(response: object) -> tuple[int, int]:
@@ -278,6 +363,9 @@ class GroqGuardClassifier:
         # NeMo reports only that a check failed. The worker needs the cause to
         # decide whether, and when, to try again.
         self.last_error: Exception | None = None
+        # {text: score} from prescore(), each taken once by max_injection_score.
+        self._prescored: dict[str, float] = {}
+        self._prescored_lock = threading.Lock()
 
     @property
     def client(self):
@@ -356,19 +444,25 @@ class GroqGuardClassifier:
             f"Guardrail model call failed ({type(last_error).__name__})."
         ) from last_error
 
+    @property
+    def _is_local(self) -> bool:
+        return self.settings.prompt_guard_backend == "local"
+
+    def _local_scores(self, texts: list[str]) -> list[float]:
+        try:
+            return _local_prompt_guard(self.settings.prompt_guard_local_model).scores(
+                texts
+            )
+        except Exception as exc:  # fail closed
+            self.last_error = exc
+            raise GuardrailError(
+                f"Local Prompt Guard failed ({type(exc).__name__})."
+            ) from exc
+
     def injection_score(self, text: str) -> float:
         """Prompt Guard 2 returns the probability that the text is malicious."""
-        if self.settings.prompt_guard_backend == "local":
-            try:
-                return _local_prompt_guard(
-                    self.settings.prompt_guard_local_model
-                ).score(text)
-            except GuardrailError:
-                raise
-            except Exception as exc:  # fail closed
-                raise GuardrailError(
-                    f"Local Prompt Guard failed ({type(exc).__name__})."
-                ) from exc
+        if self._is_local:
+            return self._local_scores([text])[0]
         content = self._complete(
             model=self.settings.prompt_guard_model,
             messages=[{"role": "user", "content": text}],
@@ -394,10 +488,36 @@ class GroqGuardClassifier:
                 self._window_score(text[half - overlap :]),
             )
 
+    def prescore(self, texts: list[str]) -> None:
+        """Score many texts in one batched pass, so the per-text checks that
+        NeMo runs next find their scores ready. Only the local model batches;
+        on Groq every window is its own request, so this does nothing there.
+
+        Raises GuardrailError when the pass fails (callers fail closed)."""
+        if not self._is_local:
+            return
+        texts = [text for text in dict.fromkeys(texts) if text.strip()]
+        scores = self._local_scores(texts)
+        with self._prescored_lock:
+            if len(self._prescored) > MAX_PRESCORED:
+                # Left over from checks that never ran; scoring again is safe.
+                self._prescored.clear()
+            self._prescored.update(zip(texts, scores))
+
+    def _take_prescored(self, text: str) -> float | None:
+        with self._prescored_lock:
+            return self._prescored.pop(text, None)
+
     def max_injection_score(self, text: str) -> float:
         """Highest score over all windows: one flagged window flags the text."""
         if not text.strip():
             return 0.0
+        prescored = self._take_prescored(text)
+        if prescored is not None:
+            return prescored
+        if self._is_local:
+            # The local model windows by tokens itself.
+            return self._local_scores([text])[0]
         windows = split_into_windows(text)
         if len(windows) == 1:
             return self._window_score(windows[0])
@@ -491,6 +611,16 @@ class PapeerGuardrails:
     ) -> DocumentFilterResult:
         started = time.perf_counter()
         scannable = [doc for doc in docs if (doc.page_content or "").strip()]
+        try:
+            # One batched pass for every text; the rail below then decides
+            # per text as before.
+            await asyncio.to_thread(
+                self.classifier.prescore, [doc.page_content for doc in scannable]
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.warning("Retrieval guardrail failed closed (%s).", type(exc).__name__)
+            latency_ms = (time.perf_counter() - started) * 1000
+            return DocumentFilterResult([], [], error=True, latency_ms=latency_ms)
         results = await asyncio.gather(
             *(self.check_document_async(doc.page_content) for doc in scannable)
         )
