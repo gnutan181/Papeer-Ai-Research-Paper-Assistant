@@ -152,50 +152,102 @@ flowchart TD
   retrieval. Its prompt requires visible-evidence JSON and explicit uncertainty.
   If it is unavailable, the UI must rely on caption/surrounding text instead.
 
+### How a document is processed
+
+Adding a file, URL or ArXiv paper returns at once. The slow part runs in the
+background, so it never blocks the page or a chat:
+
+```mermaid
+flowchart LR
+  UI[Next.js] -- Supabase token --> API[FastAPI]
+  API -- 1. save file --> R2[(R2 or local disk)]
+  API -- 2. QUEUED row --> DB[(Neon PostgreSQL)]
+  API -- 3. document id --> Q[(Redis)]
+  Q --> W[Celery worker]
+  W -- claim, then READY or FAILED --> DB
+  W -- parse, scan, embed --> V[(Qdrant)]
+  B[Celery beat] -- every minute: restart interrupted jobs --> Q
+```
+
+Every step is idempotent, so a repeated request or message does no harm:
+
+- **Adding:** a unique index on the user and the SHA-256 of the source returns
+  the existing document instead of a second one.
+- **Starting:** one `UPDATE` moves a document from `QUEUED` to `PROCESSING`.
+  A duplicate message finds nothing to claim.
+- **Writing:** each run has its own `run_id`, checked before every write. A run
+  that lost the document stops.
+- **Retrying:** a retry replaces the document's vectors. Failed attempts are
+  repeated up to four times with a growing delay; files that can never work
+  (damaged, locked, too long) fail at once.
+- **Crashes:** a running job reports a heartbeat. Beat restarts jobs that went
+  silent and sends messages that never reached Redis.
+
+The state machine is in `backend/documents.py`, the jobs in
+`backend/worker.py`, and token checks in `backend/auth.py`.
+
 ### Run locally
+
+You need Node.js 22 or newer, Docker (for Redis), and free Neon and Supabase
+projects.
 
 ```powershell
 Copy-Item .env.example .env
 uv sync --group dev
-```
-
-Set `GROQ_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and `TAVILY_API_KEY` in
-`.env`; never commit it. `ASSET_STORE=local` works without object-storage
-credentials; uploaded PDFs are then parsed and discarded.
-
-To keep uploaded PDFs (and figure images) in Cloudflare R2, create a private
-bucket and an API token with Object Read & Write on it, then set
-`ASSET_STORE=r2`, `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`,
-`R2_SECRET_ACCESS_KEY` and `R2_BUCKET_NAME`. PDFs are stored under
-`documents/`, removed by "Delete my documents", and deleted after 24 hours by
-the API's hourly cleanup. Add a one-day R2 lifecycle rule on `documents/` as a
-backstop for when the API is not running. The API refuses to serve requests if
-the R2 settings are incomplete.
-The full variable list and safe defaults are in `.env.example`.
-
-The UI is a Next.js 15 app in `frontend/`. It talks to the FastAPI server in
-`backend/api.py`, which runs the graph, ingestion and guardrails. Start both
-with one command from the project root (Node.js is required):
-
-```powershell
 uv run main.py
 ```
 
-Ctrl+C stops both. The first run installs the web packages. Use `--api-port`
-and `--web-port` to change the ports. To run them separately, use
-`uv run uvicorn backend.api:app --port 8000` and, in `frontend/`, `npm run dev`.
+Fill in `.env` before the last command; `.env.example` explains every value.
+`uv run main.py` starts Redis, updates the database tables, and runs the API,
+worker, scheduler and web UI. Open http://localhost:3000. Ctrl+C stops all but
+Redis (`docker compose stop redis`). Use `--api-port` and `--web-port` to
+change the ports.
 
-Open http://localhost:3000. Next.js forwards `/api/*` to
-`PAPEER_API_URL` (default `http://127.0.0.1:8000`), so the browser only ever
-talks to one origin and the session cookie stays httpOnly. Set
-`PAPEER_SECURE_COOKIES=true` when serving over HTTPS. Do not run `npm run
-build` while `npm run dev` is running: both write to `frontend/.next`.
+**Supabase setup:** in Authentication > URL Configuration, set the Site URL to
+`http://localhost:3000` and add `http://localhost:3000/` to the redirect URLs
+(later also your deployed address). Email sign-in works straight away; Google
+and GitHub buttons appear once you enable those providers.
+
+To run the parts separately:
+
+```powershell
+docker compose up -d redis
+uv run alembic upgrade head
+uv run uvicorn backend.api:app --port 8000
+uv run celery -A backend.worker worker --loglevel=INFO --pool=solo
+uv run celery -A backend.worker beat
+npm --prefix frontend run dev
+```
+
+On Linux, replace `--pool=solo` with `--concurrency=1`: that pool can also stop
+a job that runs longer than 30 minutes. Run exactly one `beat`. Do not run
+`npm run build` while `npm run dev` is running: both write to `frontend/.next`.
+
+**Deploying:** host the API, the worker and beat where they can run all the
+time, and use `ASSET_STORE=r2` unless they share a disk. The frontend can go on
+Vercel with Root Directory `frontend` and one variable, `PAPEER_API_URL`.
+
+To keep files in Cloudflare R2, create a private bucket and an API token with
+Object Read & Write on it, then set `ASSET_STORE=r2`, `R2_ENDPOINT_URL`,
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_NAME`. Uploads are
+stored under `uploads/<user>/` until the user deletes them, so do not add an
+expiry rule there.
 
 The application enforces 20 MB files, 40 PDF pages, 30 figures, 10 MB audio,
-five URLs, local single-flight ingestion, filename/MIME checks, temporary-file
-cleanup, strict HTTPS public URL checks, and session filters on every new
-multimodal vector query. It does not log keys, raw recordings, or complete
-private document contents.
+five URLs, per-user document and job limits, filename/MIME checks,
+temporary-file cleanup, strict HTTPS public URL checks, and user filters on
+every vector query. It does not log keys, raw recordings, or complete private
+document contents.
+
+### Tests
+
+```powershell
+docker compose up -d --wait
+uv run pytest
+```
+
+The database and queue tests use the local containers, never Neon, and are
+skipped when the containers are not running.
 
 ### Evaluation and limitations
 

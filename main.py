@@ -1,6 +1,8 @@
-"""Run the Python API and the web UI together: uv run main.py
+"""Run everything for local development: uv run main.py
 
-Ctrl+C stops both. If either one exits, the other is stopped too.
+Starts the API, the Celery worker, the Celery beat scheduler and the web UI,
+after applying database migrations. Ctrl+C stops them all. If one exits, the
+others are stopped too.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -73,8 +76,57 @@ def wait_for_api(api: subprocess.Popen, port: int) -> bool:
     return False
 
 
+def redis_answers(url: str) -> bool:
+    import redis
+
+    try:
+        with redis.Redis.from_url(url, socket_connect_timeout=5, socket_timeout=5) as client:
+            return bool(client.ping())
+    except redis.RedisError:
+        return False
+
+
+def prepare() -> bool:
+    """Check the settings, reach Redis and update the database tables."""
+    from urllib.parse import urlparse
+
+    from backend.config import ConfigurationError, load_server_settings, load_settings
+
+    try:
+        load_settings()
+        server = load_server_settings()
+    except ConfigurationError as exc:
+        print(f"{exc}\nSet it in .env; .env.example explains every value.")
+        return False
+
+    if not redis_answers(server.redis_url):
+        docker = shutil.which("docker")
+        local = urlparse(server.redis_url).hostname in {"localhost", "127.0.0.1"}
+        if local and docker:
+            print("Starting Redis with Docker...", flush=True)
+            subprocess.run(
+                [docker, "compose", "up", "-d", "--wait", "redis"], cwd=ROOT, check=False
+            )
+        if not redis_answers(server.redis_url):
+            print("Redis is not reachable. Check REDIS_URL, or start Docker and try again.")
+            return False
+
+    print("Updating the database tables...", flush=True)
+    migration = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"], cwd=ROOT, check=False
+    )
+    if migration.returncode:
+        print("The database is not reachable or could not be updated. Check DATABASE_URL.")
+        return False
+    return True
+
+
+def celery(*arguments: str) -> list[str]:
+    return [sys.executable, "-m", "celery", "-A", "backend.worker", *arguments]
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run the Papeer API and web UI.")
+    parser = argparse.ArgumentParser(description="Run Papeer locally.")
     parser.add_argument("--api-port", type=int, default=8000)
     parser.add_argument("--web-port", type=int, default=3000)
     args = parser.parse_args()
@@ -94,7 +146,9 @@ def main() -> int:
             print("Installing web UI packages (first run only)...", flush=True)
             if subprocess.run([npm, "ci"], cwd=FRONTEND, check=False).returncode:
                 return 1
-        print("Starting the API...", flush=True)
+        if not prepare():
+            return 1
+        print("Starting the API and the background worker...", flush=True)
         api = start(
             [sys.executable, "-m", "uvicorn", "backend.api:app"]
             + ["--port", str(args.api_port)],
@@ -102,6 +156,20 @@ def main() -> int:
             dict(os.environ),
         )
         processes.append(api)
+        # One job at a time: parsing a PDF already uses every CPU core. Celery's
+        # default pool does not work on Windows and is unsafe with PyTorch on macOS.
+        pool = ["--concurrency=1"] if sys.platform == "linux" else ["--pool=solo"]
+        processes.append(
+            start(celery("worker", "--loglevel=INFO", *pool), ROOT, dict(os.environ))
+        )
+        schedule = str(Path(tempfile.gettempdir()) / "papeer-celerybeat-schedule")
+        processes.append(
+            start(
+                celery("beat", "--loglevel=WARNING", "--pidfile=", f"--schedule={schedule}"),
+                ROOT,
+                dict(os.environ),
+            )
+        )
         if not wait_for_api(api, args.api_port):
             print("The API did not start. See the error above.")
             return 1
@@ -111,12 +179,12 @@ def main() -> int:
             start([node, str(NEXT), "dev", "--port", str(args.web_port)], FRONTEND, web_env)
         )
         print(
-            f"\nPapeer: http://localhost:{args.web_port}  (Ctrl+C stops both)\n",
+            f"\nPapeer: http://localhost:{args.web_port}  (Ctrl+C stops everything)\n",
             flush=True,
         )
         while all(process.poll() is None for process in processes):
             time.sleep(0.5)
-        print("One server stopped, so the other is being stopped too.")
+        print("One process stopped, so the others are being stopped too.")
         return 1
     except KeyboardInterrupt:
         print("\nStopping...")
