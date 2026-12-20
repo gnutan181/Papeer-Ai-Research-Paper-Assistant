@@ -61,7 +61,8 @@ scrape queries PostgreSQL, so it also keeps Neon awake.
 | `papeer_provider_paused_seconds > 0` for 15 min | A provider has an outage or a used-up quota |
 
 Logs are JSON. Search by `correlation_id` (the `X-Request-ID` of a response),
-`job_id`, `document_id` or `tenant_id`.
+`job_id`, `document_id` or `tenant_id`. In Langfuse, filter traces on the metadata
+key `correlation_id` to see what the models did for the same request.
 
 ## Incidents
 

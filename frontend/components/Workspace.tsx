@@ -25,6 +25,8 @@ export function Workspace({ config, email, onSignOut }: Props) {
   const [thinking, setThinking] = useState(false);
   const [streamingIndex, setStreamingIndex] = useState<number | null>(null);
   const [accuracyStt, setAccuracyStt] = useState(false);
+  // Groups the questions of one chat in the traces; a cleared chat starts a new one.
+  const conversation = useRef<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
   const refreshDocuments = useCallback(async () => {
@@ -52,7 +54,13 @@ export function Workspace({ config, email, onSignOut }: Props) {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, thinking]);
 
+  function clearChat() {
+    setMessages([]);
+    conversation.current = null;
+  }
+
   async function send(prompt: string) {
+    const conversationId = (conversation.current ??= crypto.randomUUID());
     const isBtw = prompt.trim().toLowerCase().startsWith("/btw");
     if (isBtw) {
       const query = prompt.trim().slice(4).trim();
@@ -71,7 +79,7 @@ export function Workspace({ config, email, onSignOut }: Props) {
       setThinking(true);
       setStreamingIndex(answerIndex);
       try {
-        await api.btw(query, (text) => update(text));
+        await api.btw(query, conversationId, (text) => update(text));
       } catch {
         update(CHAT_ERROR, true);
       } finally {
@@ -85,7 +93,7 @@ export function Workspace({ config, email, onSignOut }: Props) {
     setMessages((list) => [...list, { role: "user", content: prompt }]);
     setThinking(true);
     try {
-      const result = await api.chat(prompt, history);
+      const result = await api.chat(prompt, history, conversationId);
       setMessages((list) => [
         ...list,
         { role: "assistant", content: result.answer || "No response generated.", error: result.error },
@@ -104,10 +112,10 @@ export function Workspace({ config, email, onSignOut }: Props) {
         documents={documents}
         accuracyStt={accuracyStt}
         onAccuracyChange={setAccuracyStt}
-        onClearChat={() => setMessages([])}
+        onClearChat={clearChat}
         onDocumentsChanged={refreshDocuments}
         onDocumentsDeleted={() => {
-          setMessages([]);
+          clearChat();
           void refreshDocuments();
         }}
       />

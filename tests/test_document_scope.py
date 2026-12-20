@@ -107,7 +107,7 @@ def test_scope_travels_from_the_question_to_the_search(monkeypatch):
     seen = {}
 
     class Graph:
-        def invoke(self, state):
+        def invoke(self, state, config=None):
             tool = rag_graph.retrieve_from_vectorstore.func
             tool(
                 query="q",

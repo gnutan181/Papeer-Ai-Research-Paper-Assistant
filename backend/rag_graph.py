@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import uuid
@@ -20,6 +21,7 @@ from backend.guardrails import (
     filter_untrusted_documents,
     guard_input,
     guard_output,
+    is_prescanned,
 )
 from backend.llm import make_llm
 from backend.models import (
@@ -30,7 +32,9 @@ from backend.models import (
     RelevancyDecision,
     RouterDecision,
 )
+from backend.retrieval.multimodal_store import MultimodalStore
 from backend.retrieval.orchestration import retrieve_uploaded_evidence
+from backend.tracing import describe, named, observe
 
 logger = logging.getLogger(__name__)
 
@@ -72,15 +76,7 @@ def input_guard_node(state: RAGState) -> dict:
     result = guard_input(str(query), settings)
     if result.allowed:
         return {"guardrail_message": None}
-    return {
-        "guardrail_message": result.message,
-        "answer": result.message,
-        "messages": [AIMessage(content=result.message)],
-    }
-
-
-def after_input_guard(state: RAGState) -> str:
-    return "blocked" if state.get("guardrail_message") else "allowed"
+    return {"guardrail_message": result.message}
 
 
 def _screen_documents(docs: list[Document]) -> tuple[list[Document], dict]:
@@ -92,6 +88,22 @@ def _screen_documents(docs: list[Document]) -> tuple[list[Document], dict]:
     result = filter_untrusted_documents(docs, settings)
     update = {"guardrail_message": RETRY_MESSAGE} if result.error else {}
     return result.kept, update
+
+
+def _remember_safe(session_id: str, docs: list[Document]) -> None:
+    """Store the verdict on figures and tables indexed before uploads were scanned
+    completely, so that the next question does not scan them again."""
+    element_ids = [
+        doc.metadata["element_id"]
+        for doc in docs
+        if not is_prescanned(doc) and doc.metadata.get("extraction_method")
+    ]
+    if not element_ids or not settings.guardrails_enabled:
+        return
+    try:
+        MultimodalStore(settings).mark_scanned(session_id, element_ids)
+    except Exception as exc:  # noqa: BLE001 - it is only scanned again next time
+        logger.warning("Could not store scan verdicts (%s)", type(exc).__name__)
 
 
 # ── Router ────────────────────────────────────────────────────────────────────
@@ -131,7 +143,9 @@ ROUTER_PROMPT = ChatPromptTemplate.from_messages(
     ]
 )
 
-router_chain = ROUTER_PROMPT | llm.with_structured_output(RouterDecision)
+router_chain = ROUTER_PROMPT | named(llm, "route-question").with_structured_output(
+    RouterDecision
+)
 
 
 def _loaded_paper_titles(session_id: str | None) -> str:
@@ -252,13 +266,20 @@ def retrieve_from_vectorstore(
     document_scope = (state or {}).get("document_scope")
     if document_scope is not None:
         search_filters = {**(search_filters or {}), "document_ids": list(document_scope)}
-    docs = retrieve_uploaded_evidence(
-        queries,
-        session_id=session_id,
-        settings=settings,
-        k=k,
-        filters=search_filters,
-    )
+    with observe(
+        "retrieve-passages",
+        "retriever",
+        input=queries,
+        metadata={"k": k, "filters": search_filters or {}},
+    ) as step:
+        docs = retrieve_uploaded_evidence(
+            queries,
+            session_id=session_id,
+            settings=settings,
+            k=k,
+            filters=search_filters,
+        )
+        step.update(output=describe(docs))
     if not docs:
         return [
             ToolMessage(
@@ -266,7 +287,9 @@ def retrieve_from_vectorstore(
                 tool_call_id=tool_call_id,
             )
         ]
+    # Uploads were scanned when they were added; this only checks what was not.
     docs, guard_update = _screen_documents(docs)
+    _remember_safe(session_id, docs)
     if not docs:
         return [
             ToolMessage(
@@ -285,6 +308,15 @@ def retrieve_from_vectorstore(
             }
         ),
     ]
+
+
+def _search_web(client: TavilyClient, query: str, max_results: int) -> list[dict]:
+    with observe(
+        "search-web", "retriever", input=query, metadata={"max_results": max_results}
+    ) as step:
+        results = client.search(query, max_results=max_results).get("results") or []
+        step.update(output=results)
+    return results
 
 
 def _web_result_documents(results: list[dict]) -> list[Document]:
@@ -322,10 +354,10 @@ def web_search(
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
     client = TavilyClient(api_key=settings.tavily_api_key)
-    results = client.search(optimized_query, max_results=max_results)
-    if not results.get("results"):
+    results = _search_web(client, optimized_query, max_results)
+    if not results:
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
-    web_docs = _web_result_documents(results["results"])
+    web_docs = _web_result_documents(results)
     web_docs, guard_update = _screen_documents(web_docs)
     if not web_docs:
         return [
@@ -372,11 +404,11 @@ MULTI_QUERY_SYSTEM = (
 # with `tool_use_failed`. JSON-schema mode is a better fit for this extractor.
 # Do not enable strict mode here because the filter fields are intentionally
 # optional.
-self_query_llm = llm.with_structured_output(
+self_query_llm = named(llm, "extract-filters").with_structured_output(
     MetadataFilters,
     method="json_schema",
 )
-multi_query_llm = llm.with_structured_output(QueryVariants)
+multi_query_llm = named(llm, "expand-query").with_structured_output(QueryVariants)
 
 
 # ── Relevancy check ───────────────────────────────────────────────────────────
@@ -390,7 +422,7 @@ RELEVANCY_CHECK_SYSTEM = (
     "no useful information.\n\nBe lenient: if there is any substantive overlap, return true."
 )
 
-relevancy_llm = llm.with_structured_output(RelevancyDecision)
+relevancy_llm = named(llm, "grade-relevance").with_structured_output(RelevancyDecision)
 
 QUERY_REWRITE_SYSTEM = (
     "You are a query rewriting assistant for a research paper retrieval system. "
@@ -401,7 +433,7 @@ QUERY_REWRITE_SYSTEM = (
     "semantic search variants of it in `variants`. Do not answer the question."
 )
 
-rewrite_llm = llm.with_structured_output(QueryRewrite)
+rewrite_llm = named(llm, "rewrite-query").with_structured_output(QueryRewrite)
 
 # The relevance grader reads each retrieved page, not a short prefix: the
 # passage that answers a question is often far from the top of the page.
@@ -588,10 +620,8 @@ def query_rewrite_node(state: RAGState) -> dict:
 def web_fallback_node(state: RAGState) -> dict:
     """Use the web only after local retrieval and one rewrite fail relevance."""
     query = state["query"]
-    results = (
-        TavilyClient(api_key=settings.tavily_api_key)
-        .search(query, max_results=4)
-        .get("results", [])
+    results = _search_web(
+        TavilyClient(api_key=settings.tavily_api_key), query, max_results=4
     )
     docs, guard_update = _screen_documents(_web_result_documents(results))
     return {
@@ -615,7 +645,9 @@ CLAIM_ANALYSIS_PROMPT = (
     "- verdict_summary should be 1-2 sentences suitable for display to the user."
 )
 
-verification_llm = llm.with_structured_output(ClaimVerificationResult)
+verification_llm = named(llm, "verify-claim").with_structured_output(
+    ClaimVerificationResult
+)
 
 
 def _screen_tavily_results(
@@ -646,16 +678,14 @@ def verify_claim_node(state: RAGState) -> dict:
     tavily_client = TavilyClient(api_key=settings.tavily_api_key)
 
     # General web search for recent work superseding the claim
-    general_results = tavily_client.search(
-        f"recent research superseding: {claim[:200]}",
-        max_results=5,
-    ).get("results", [])
+    general_results = _search_web(
+        tavily_client, f"recent research superseding: {claim[:200]}", max_results=5
+    )
 
     # arXiv-targeted search via web to get paper titles and links
-    arxiv_results = tavily_client.search(
-        f"site:arxiv.org {claim[:200]}",
-        max_results=5,
-    ).get("results", [])
+    arxiv_results = _search_web(
+        tavily_client, f"site:arxiv.org {claim[:200]}", max_results=5
+    )
 
     # Retrieval rail: Tavily snippets reach the verification prompt.
     general_results, arxiv_results, guard_update = _screen_tavily_results(
@@ -736,7 +766,10 @@ def generate_answer_node(state: RAGState) -> dict:
                     "trustworthy context. Cite each factual sentence as [S1], [S2], etc.\n\n"
                     f"{context}\n\nQuestion: {query}"
                 )
-                answer = str(llm.invoke([{"role": "user", "content": prompt}]).content)
+                response = named(llm, "generate-answer").invoke(
+                    [{"role": "user", "content": prompt}]
+                )
+                answer = str(response.content)
                 llm_generated = True
                 if settings.guardrails_enabled:
                     # Remove citations that do not point at retrieved evidence.
@@ -782,7 +815,11 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        answer = llm.invoke([{"role": "user", "content": prompt}]).content
+        answer = (
+            named(llm, "generate-answer")
+            .invoke([{"role": "user", "content": prompt}])
+            .content
+        )
 
     if llm_generated:
         verdict = guard_output(str(answer), settings)
@@ -832,6 +869,74 @@ def after_query_rewrite_routing(state: RAGState) -> str:
     return "web_fallback"
 
 
+def _build_evidence_graph():
+    """Route the question and search the user's papers. Stops before anything that
+    sends the question to the web or writes an answer."""
+    graph = StateGraph(RAGState)
+    graph.add_node("router", router_node)
+    graph.add_node("self_query", self_query_node)
+    graph.add_node("multi_query", multi_query_node)
+    graph.add_node("agent_node", agent_node)
+    graph.add_node("retrieval", base_tool_node)
+    graph.set_entry_point("router")
+    graph.add_conditional_edges(
+        "router",
+        route_query,
+        {
+            "retrieve": "self_query",
+            "web_search": END,
+            "verify_claim": END,
+            "direct_answer": END,
+        },
+    )
+    graph.add_edge("self_query", "multi_query")
+    graph.add_edge("multi_query", "agent_node")
+    graph.add_edge("agent_node", "retrieval")
+    graph.add_edge("retrieval", END)
+    return graph.compile(name="gather-evidence")
+
+
+async def _guard_while_gathering(state: RAGState, gather) -> dict:
+    """Check the question while its evidence is being found. The verdict decides:
+    when it is no, the refusal is returned at once and the evidence is dropped."""
+    evidence = asyncio.create_task(asyncio.to_thread(gather, state))
+    try:
+        verdict = await asyncio.to_thread(input_guard_node, state)
+    except BaseException:
+        evidence.cancel()
+        raise
+    if verdict["guardrail_message"]:
+        evidence.cancel()
+        # Also collects an error of the evidence, which no longer matters.
+        await asyncio.gather(evidence, return_exceptions=True)
+        return verdict
+    return await evidence
+
+
+def make_guarded_start():
+    evidence_graph = _build_evidence_graph()
+
+    def guarded_start(state: RAGState) -> dict:
+        # asyncio.run() would wait for the dropped search to finish; closing a
+        # loop of our own does not.
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(
+                _guard_while_gathering(state, evidence_graph.invoke)
+            )
+        finally:
+            loop.close()
+
+    return guarded_start
+
+
+def after_guarded_start(state: RAGState) -> str:
+    if state.get("guardrail_message"):
+        # Set by the input guard, or by a scan of the passages that failed.
+        return "blocked"
+    return state["route"]
+
+
 def build_graph():
     """Build an in-memory graph.
 
@@ -839,8 +944,8 @@ def build_graph():
     messages survive a server restart or become visible to another visitor.
     """
     graph = StateGraph(RAGState)
-    graph.add_node("input_guard", input_guard_node)
-    graph.add_node("router", router_node)
+    graph.add_node("guarded_start", make_guarded_start())
+    # The second search, after a query rewrite.
     graph.add_node("self_query", self_query_node)
     graph.add_node("multi_query", multi_query_node)
     graph.add_node("agent_node", agent_node)
@@ -851,18 +956,13 @@ def build_graph():
     graph.add_node("verify_claim", verify_claim_node)
     graph.add_node("generate_answer", generate_answer_node)
 
-    graph.set_entry_point("input_guard")
+    graph.set_entry_point("guarded_start")
     graph.add_conditional_edges(
-        "input_guard",
-        after_input_guard,
-        {"blocked": END, "allowed": "router"},
-    )
-
-    graph.add_conditional_edges(
-        "router",
-        route_query,
+        "guarded_start",
+        after_guarded_start,
         {
-            "retrieve": "self_query",
+            "blocked": "generate_answer",
+            "retrieve": "relevancy_check",
             # Live-information questions need no paper query expansion.
             "web_search": "agent_node",
             "verify_claim": "verify_claim",

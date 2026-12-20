@@ -29,6 +29,7 @@ from langchain_core.documents import Document
 
 from backend import providers
 from backend.config import Settings
+from backend.tracing import describe, in_this_context, observe
 
 logger = logging.getLogger(__name__)
 # NeMo's INFO/DEBUG runtime logs include the full user message and document
@@ -256,10 +257,15 @@ def _local_prompt_guard(model_name: str) -> LocalPromptGuard:
     return LocalPromptGuard(model_name)
 
 
-def _record_usage(model: str, response: object) -> None:
+def _token_counts(response: object) -> tuple[int, int]:
     usage = getattr(response, "usage", None)
     tokens = [getattr(usage, name, 0) for name in ("prompt_tokens", "completion_tokens")]
     sent, received = (value if isinstance(value, int) else 0 for value in tokens)
+    return sent, received
+
+
+def _record_usage(model: str, response: object) -> None:
+    sent, received = _token_counts(response)
     providers.record_usage("groq", model, calls=1, input_tokens=sent, output_tokens=received)
 
 
@@ -299,14 +305,41 @@ class GroqGuardClassifier:
         elif delay:
             time.sleep(delay)
 
+    def _call(self, **kwargs) -> str:
+        model = kwargs["model"]
+        with observe(
+            "score-injection"
+            if model == self.settings.prompt_guard_model
+            else "classify-safety",
+            "generation",
+            model=model,
+            input=kwargs["messages"],
+            model_parameters={
+                key: kwargs[key] for key in ("temperature", "reasoning_effort") if key in kwargs
+            },
+        ) as step:
+            response = self.client.chat.completions.create(**kwargs)
+            _record_usage(model, response)
+            message = response.choices[0].message
+            content = str(message.content or "").strip()
+            sent, received = _token_counts(response)
+            reasoning = getattr(message, "reasoning", None)
+            step.update(
+                output={
+                    "role": "assistant",
+                    "content": content,
+                    **({"reasoning": reasoning} if isinstance(reasoning, str) else {}),
+                },
+                usage_details={"input": sent, "output": received},
+            )
+        return content
+
     def _complete(self, **kwargs) -> str:
         last_error: Exception | None = None
         for attempt in range(2):
             self._limit(kwargs["model"])
             try:
-                response = self.client.chat.completions.create(**kwargs)
-                _record_usage(kwargs["model"], response)
-                return str(response.choices[0].message.content or "").strip()
+                return self._call(**kwargs)
             except Exception as exc:
                 if _is_context_length_error(exc):
                     raise ContextLengthExceeded("Guardrail window too long.") from exc
@@ -369,7 +402,7 @@ class GroqGuardClassifier:
         if len(windows) == 1:
             return self._window_score(windows[0])
         with ThreadPoolExecutor(max_workers=MAX_PARALLEL_WINDOWS) as pool:
-            return max(pool.map(self._window_score, windows))
+            return max(pool.map(in_this_context(self._window_score), windows))
 
     def is_unsafe(self, text: str, content_kind: str) -> bool:
         if not text.strip():
@@ -509,9 +542,23 @@ def _run(coro):
 _ALLOW = GuardResult(True, "allow")
 
 
+def _verdict(step, result: GuardResult) -> GuardResult:
+    """Show the verdict on the step; a check that could not finish stands out."""
+    step.update(
+        output={"verdict": result.verdict},
+        **({"level": "ERROR"} if result.verdict == "error" else {}),
+    )
+    return result
+
+
 def guard_input(text: str, settings: Settings) -> GuardResult:
     if not settings.guardrails_enabled:
         return _ALLOW
+    with observe("guard-input", "guardrail", input=text) as step:
+        return _verdict(step, _guard_input(text, settings))
+
+
+def _guard_input(text: str, settings: Settings) -> GuardResult:
     try:
         return _run(get_guardrails(settings).check_input_async(text))
     except Exception as exc:  # noqa: BLE001 - fail closed, including NeMo start-up errors
@@ -537,11 +584,21 @@ def filter_untrusted_documents(
     unscanned = [doc for doc in docs if not is_prescanned(doc)]
     if not unscanned:
         return DocumentFilterResult(list(docs))
-    try:
-        result = _run(get_guardrails(settings).filter_documents_async(unscanned))
-    except Exception as exc:  # noqa: BLE001 - fail closed, including NeMo start-up errors
-        logger.warning("Retrieval guardrail failed closed (%s).", type(exc).__name__)
-        return DocumentFilterResult([], [], error=True)
+    with observe("guard-sources", "guardrail", input=describe(unscanned)) as step:
+        try:
+            result = _run(get_guardrails(settings).filter_documents_async(unscanned))
+        except Exception as exc:  # noqa: BLE001 - fail closed, including NeMo start-up errors
+            logger.warning("Retrieval guardrail failed closed (%s).", type(exc).__name__)
+            step.update(output={"error": True}, level="ERROR")
+            return DocumentFilterResult([], [], error=True)
+        step.update(
+            output={
+                "kept": len(result.kept),
+                "dropped": [describe_source(doc) for doc in result.dropped],
+                "error": result.error,
+            },
+            **({"level": "ERROR"} if result.error else {}),
+        )
     if len(unscanned) == len(docs):
         return result
     kept_ids = {id(doc) for doc in result.kept}
@@ -610,6 +667,11 @@ def screen_documents_for_indexing(
 def guard_output(text: str, settings: Settings) -> GuardResult:
     if not settings.guardrails_enabled:
         return _ALLOW
+    with observe("guard-output", "guardrail", input=text) as step:
+        return _verdict(step, _guard_output(text, settings))
+
+
+def _guard_output(text: str, settings: Settings) -> GuardResult:
     try:
         return _run(get_guardrails(settings).check_output_async(text))
     except Exception as exc:  # noqa: BLE001 - fail closed, including NeMo start-up errors

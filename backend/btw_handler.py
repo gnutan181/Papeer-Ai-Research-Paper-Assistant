@@ -13,6 +13,7 @@ from backend.guardrails import (
 )
 from backend.llm import make_llm
 from backend.models import BtwRouteDecision
+from backend.tracing import in_one_context, langchain_config, named, observe, trace
 
 settings = load_settings()
 # Same construction as the main graph: request timeout and retries.
@@ -36,8 +37,31 @@ llm = make_llm(settings)
 # Generator / yield
 
 
-def handle_btw(query: str) -> Generator[str, None, None]:
+def handle_btw(
+    query: str, user_id: str | None = None, conversation_id: str | None = None
+) -> Generator[str, None, None]:
     """Off-topic side channel — never touches the vector store or checkpointer."""
+    return in_one_context(_traced(query, user_id, conversation_id))
+
+
+def _traced(
+    query: str, user_id: str | None, conversation_id: str | None
+) -> Generator[str, None, None]:
+    with trace(
+        "answer-side-question",
+        user_id=user_id,
+        session_id=conversation_id,
+        metadata={"feature": "btw"},
+        input=query,
+    ) as root:
+        shown = []
+        for chunk in _answer(query):
+            shown.append(chunk)
+            yield chunk
+        root.update(output="".join(shown))
+
+
+def _answer(query: str) -> Generator[str, None, None]:
     # Same input rail as the main graph: block before any LLM or web call.
     verdict = guard_input(query, settings)
     if not verdict.allowed:
@@ -56,14 +80,18 @@ def handle_btw(query: str) -> Generator[str, None, None]:
             ("human", "{query}"),
         ]
     )
-    decision = (route_prompt | llm.with_structured_output(BtwRouteDecision)).invoke(
-        {"query": query}
-    )
+    config = langchain_config()
+    router = named(llm, "decide-web-search").with_structured_output(BtwRouteDecision)
+    decision = (route_prompt | router).invoke({"query": query}, config=config)
 
     inputs = {"query": query}
     if decision.needs_web_search:
         client = TavilyClient(api_key=settings.tavily_api_key)
-        results = client.search(query, max_results=3).get("results", [])
+        with observe(
+            "search-web", "retriever", input=query, metadata={"max_results": 3}
+        ) as step:
+            results = client.search(query, max_results=3).get("results", [])
+            step.update(output=results)
         # Retrieval rail: drop web results carrying injected instructions.
         screened = filter_untrusted_documents(
             [
@@ -107,9 +135,9 @@ def handle_btw(query: str) -> Generator[str, None, None]:
             ]
         )
 
-    chain = answer_prompt | llm
+    chain = answer_prompt | named(llm, "generate-answer")
     if not settings.guardrails_enabled:
-        for chunk in chain.stream(inputs):
+        for chunk in chain.stream(inputs, config=config):
             if chunk.content:
                 yield chunk.content
         return
@@ -117,6 +145,6 @@ def handle_btw(query: str) -> Generator[str, None, None]:
     # Output rail, same as the main graph. Text that has been streamed to the
     # screen cannot be taken back, so the whole answer is generated and checked
     # before any of it is shown. A failed check blocks (fail closed).
-    answer = str(chain.invoke(inputs).content)
+    answer = str(chain.invoke(inputs, config=config).content)
     verdict = guard_output(answer, settings)
     yield answer if verdict.allowed else verdict.message

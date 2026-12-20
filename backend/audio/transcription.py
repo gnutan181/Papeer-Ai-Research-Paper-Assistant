@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from backend.config import Settings
 from backend.ingestion.validators import validate_audio
+from backend.tracing import observe
 
 
 class TranscriptionError(RuntimeError):
@@ -42,13 +43,20 @@ def transcribe_audio(
     last_error: Exception | None = None
     for attempt in range(2):
         try:
-            response = client.audio.transcriptions.create(
-                file=(filename, io.BytesIO(data)),
+            with observe(
+                "transcribe-audio",
+                "generation",
                 model=model,
-                response_format="json",
-                temperature=0.0,
-            )
-            text = str(getattr(response, "text", "")).strip()
+                input={"audio_bytes": len(data), "mime_type": mime_type},
+            ) as step:
+                response = client.audio.transcriptions.create(
+                    file=(filename, io.BytesIO(data)),
+                    model=model,
+                    response_format="json",
+                    temperature=0.0,
+                )
+                text = str(getattr(response, "text", "")).strip()
+                step.update(output=text)
             if not text:
                 raise TranscriptionError("No speech was detected in that recording.")
             return Transcript(text=text, model=model)

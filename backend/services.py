@@ -7,6 +7,7 @@ import logging
 from langchain_core.messages import AIMessage, HumanMessage
 
 from backend.config import Settings
+from backend.tracing import langchain_config, trace
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +31,12 @@ def answer_question(
     history: list[dict[str, str]],
     user_id: str,
     documents: dict[str, str],
+    conversation_id: str | None = None,
 ) -> str:
     """Run the grounded LangGraph workflow; history ends before this question.
 
-    ``documents`` is {id: title} of what this user may search.
+    ``documents`` is {id: title} of what this user may search. ``conversation_id``
+    only groups the questions of one chat in Langfuse.
     """
     messages: list[HumanMessage | AIMessage] = [
         HumanMessage(content=item["content"])
@@ -43,27 +46,37 @@ def answer_question(
     ]
     messages.append(HumanMessage(content=question))
     try:
-        result = graph.invoke(
-            {
-                "messages": messages,
-                "session_id": user_id,
-                "query": question,
-                "route": None,
-                "retrieved_docs": [],
-                "retrieval_attempts": 0,
-                "claim_verdict": None,
-                "claim_source": None,
-                "superseding_papers": [],
-                "answer": None,
-                "is_relevant": None,
-                "rewrite_count": 0,
-                "search_filters": {},
-                "search_queries": [],
-                "web_fallback_attempted": False,
-                "document_scope": documents,
-            }
-        )
-        return result.get("answer") or "No response generated."
+        with trace(
+            "answer-question",
+            user_id=user_id,
+            session_id=conversation_id,
+            metadata={"feature": "chat"},
+            input=question,
+        ) as root:
+            result = graph.invoke(
+                {
+                    "messages": messages,
+                    "session_id": user_id,
+                    "query": question,
+                    "route": None,
+                    "retrieved_docs": [],
+                    "retrieval_attempts": 0,
+                    "claim_verdict": None,
+                    "claim_source": None,
+                    "superseding_papers": [],
+                    "answer": None,
+                    "is_relevant": None,
+                    "rewrite_count": 0,
+                    "search_filters": {},
+                    "search_queries": [],
+                    "web_fallback_attempted": False,
+                    "document_scope": documents,
+                },
+                config=langchain_config(),
+            )
+            answer = result.get("answer") or "No response generated."
+            root.update(output=answer, metadata={"route": result.get("route")})
+        return answer
     except Exception:
         logger.exception("Grounded response failed")
         return CHAT_ERROR

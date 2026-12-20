@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import tempfile
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -253,8 +254,10 @@ def publish(run: Run, settings: Settings, complete: Callable[..., bool]) -> None
 
     with run.stage(Stage.INDEXING):
         with rejecting():
-            safe = _scan(run, settings, artifacts, content.chunks)
-        if len(safe) < len(content.chunks):
+            safe, elements = _scan(
+                run, settings, artifacts, content.chunks, content.elements
+            )
+        if len(safe) < len(content.chunks) or len(elements) < len(content.elements):
             warnings.append("Some pages looked like instructions to the assistant and were left out.")
         with run.provider("qdrant"):
             vector_store.index_version(
@@ -267,11 +270,11 @@ def publish(run: Run, settings: Settings, complete: Callable[..., bool]) -> None
                 run.ensure_owned,
                 run.progress,
             )
-            if content.elements:
+            if elements:
                 with _optional(run, warnings, required=not content.chunks):
                     run.ensure_owned()
                     MultimodalStore(settings).index(
-                        content.elements,
+                        elements,
                         document_title=title,
                         source_type=content.source_type,
                         expires_at=vector_store.NEVER_EXPIRES,
@@ -293,19 +296,80 @@ def publish(run: Run, settings: Settings, complete: Callable[..., bool]) -> None
 
 
 def _scan(
-    run: Run, settings: Settings, artifacts: Artifacts, chunks: list[Document]
-) -> list[tuple[Document, int]]:
-    """Check each page for prompt injection once; returns the safe chunks with
-    their position. Verdicts are saved as they arrive: the scan is slow, and
-    the provider allows only so many requests a day."""
+    run: Run,
+    settings: Settings,
+    artifacts: Artifacts,
+    chunks: list[Document],
+    elements: list[DocumentElement],
+) -> tuple[list[tuple[Document, int]], list[DocumentElement]]:
+    """Check everything searchable for prompt injection, once, so that questions
+    never do. Returns the safe chunks with their position, and the safe elements."""
     pages: dict[str, str] = {}
     for position, chunk in enumerate(chunks):
         chunk.metadata["chunk_index"] = position
         text = _page_text(chunk)
         pages.setdefault(_page_key(text), text)
     if not settings.guardrails_enabled:
-        return [*zip(chunks, range(len(chunks)), strict=True)]
+        return [*zip(chunks, range(len(chunks)), strict=True)], elements
 
+    verdicts = _verdicts(run, settings, artifacts, pages)
+    safe = []
+    for position, chunk in enumerate(chunks):
+        if verdicts[_page_key(_page_text(chunk))]:
+            chunk.metadata[guardrails.SCANNED_AT_UPLOAD_KEY] = True
+            safe.append((chunk, position))
+    safe_elements = _scan_elements(run, settings, artifacts, elements, pages, verdicts)
+    if (chunks and not safe) or (elements and not chunks and not safe_elements):
+        raise permanent(
+            "blocked_content",
+            "This document looks like it contains instructions aimed at the "
+            "assistant, so it was not added.",
+        )
+    return safe, safe_elements
+
+
+def _scan_elements(
+    run: Run,
+    settings: Settings,
+    artifacts: Artifacts,
+    elements: list[DocumentElement],
+    pages: dict[str, str],
+    verdicts: dict[str, bool],
+) -> list[DocumentElement]:
+    """Scan figures, tables and OCR text. Most elements repeat the text of a page
+    that already has a verdict; the rest are checked together, page by page,
+    because the provider allows only a few requests a minute."""
+    # Joined in order: the element of a text file is the whole file.
+    safe_text = " ".join(_plain(text) for key, text in pages.items() if verdicts[key])
+    flagged = [_plain(text) for key, text in pages.items() if not verdicts[key]]
+    kept: dict[str, int | None] = {}  # element id: the page still to be checked
+    unknown: dict[int, list[str]] = defaultdict(list)
+    for element in elements:
+        parts = (element.section_title, element.caption, element.text, element.table_markdown)
+        new = [part for part in parts if part and _plain(part) not in safe_text]
+        if element.text in new and any(_plain(element.text) in page for page in flagged):
+            continue
+        kept[element.element_id] = element.page_number if new else None
+        unknown[element.page_number] += new
+    groups = {page: "\n\n".join(dict.fromkeys(parts)) for page, parts in unknown.items() if parts}
+    verdicts = _verdicts(
+        run, settings, artifacts, {_page_key(text): text for text in groups.values()}
+    )
+    return [
+        element.model_copy(update={guardrails.SCANNED_AT_UPLOAD_KEY: True})
+        for element in elements
+        if element.element_id in kept
+        and ((page := kept[element.element_id]) is None or verdicts[_page_key(groups[page])])
+    ]
+
+
+def _verdicts(
+    run: Run, settings: Settings, artifacts: Artifacts, pages: dict[str, str]
+) -> dict[str, bool]:
+    """Whether each text is safe, by key. Verdicts are saved as they arrive: the
+    scan is slow, and the provider allows only so many requests a day."""
+    if not pages:
+        return {}
     with run.provider("storage"):
         verdicts = artifacts.load_scan()
     open_pages = [key for key in pages if key not in verdicts]
@@ -328,19 +392,12 @@ def _scan(
         with run.provider("storage"):
             artifacts.save_scan(verdicts)
         run.progress(len(pages) - len(open_pages) + start + len(batch), len(pages))
+    return verdicts
 
-    safe = []
-    for position, chunk in enumerate(chunks):
-        if verdicts[_page_key(_page_text(chunk))]:
-            chunk.metadata[guardrails.SCANNED_AT_UPLOAD_KEY] = True
-            safe.append((chunk, position))
-    if chunks and not safe:
-        raise permanent(
-            "blocked_content",
-            "This document looks like it contains instructions aimed at the "
-            "assistant, so it was not added.",
-        )
-    return safe
+
+def _plain(text: str) -> str:
+    """Two parsers break the same lines differently."""
+    return " ".join(text.split())
 
 
 def _page_text(chunk: Document) -> str:

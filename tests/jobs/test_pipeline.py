@@ -371,7 +371,8 @@ def test_pages_are_scanned_once_even_when_the_scan_is_interrupted(
     providers.get_redis().flushdb()
     system.settle(skipping=100)
     _completed(system, job, chunks=10)
-    assert len(scanner.scanned) == 10
+    pages = [doc for doc in scanner.scanned if doc.page_content.startswith("page")]
+    assert len(pages) == 10
 
 
 def test_flagged_pages_are_left_out(system, user, scanner, monkeypatch):

@@ -249,7 +249,7 @@ def test_chat_uses_only_complete_documents(client, system, user, monkeypatch):
     seen = []
     monkeypatch.setattr(api, "get_graph", lambda: None)
     monkeypatch.setattr(
-        services, "answer_question", lambda *args: seen.append(args[3:]) or "ok"
+        services, "answer_question", lambda *args, **_: seen.append(args[3:]) or "ok"
     )
     added = _upload(client, user).json()
     for _ in range(2):

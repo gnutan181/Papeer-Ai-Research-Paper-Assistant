@@ -174,21 +174,26 @@ export const api = {
 
   deleteDocuments: () => request<{ deleted: number }>("/api/documents", { method: "DELETE" }),
 
-  chat: (message: string, history: ChatMessage[]) =>
+  chat: (message: string, history: ChatMessage[], conversationId: string) =>
     postJson<{ answer: string; error: boolean }>("/api/chat", {
       message,
       // Side-channel (/btw) exchanges never enter the grounded conversation.
       history: history
         .filter((item) => !item.sideNote)
         .map(({ role, content }) => ({ role, content })),
+      conversation_id: conversationId,
     }),
 
   /** Streams the /btw answer, calling onText with the text received so far. */
-  async btw(query: string, onText: (text: string) => void): Promise<string> {
+  async btw(
+    query: string,
+    conversationId: string,
+    onText: (text: string) => void,
+  ): Promise<string> {
     const response = await send("/api/btw", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, conversation_id: conversationId }),
     });
     if (!response.ok || !response.body) throw new Error(UNAVAILABLE);
     const reader = response.body.getReader();

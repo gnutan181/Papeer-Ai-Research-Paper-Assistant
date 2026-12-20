@@ -47,6 +47,7 @@ from backend.ingestion.validators import (
 from backend.jobs.pipeline import ARXIV_PREFIX
 from backend.jobs.store import Item, JobStore, NewSource, RequestKey
 from backend.observability import configure, current_correlation_id
+from backend.tracing import trace
 
 logger = logging.getLogger(__name__)
 
@@ -207,10 +208,12 @@ class HistoryItem(BaseModel):
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     history: list[HistoryItem] = Field(default_factory=list, max_length=MAX_HISTORY_MESSAGES)
+    conversation_id: uuid.UUID | None = None  # groups traces; grants nothing
 
 
 class BtwIn(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    conversation_id: uuid.UUID | None = None
 
 
 # ── Public ────────────────────────────────────────────────────────────────────
@@ -479,19 +482,26 @@ def chat(body: ChatIn, user: User) -> dict:
     searchable = get_store().searchable(user)
     history = [item.model_dump() for item in body.history]
     answer = services.answer_question(
-        get_graph(), body.message.strip(), history, str(user), searchable
+        get_graph(),
+        body.message.strip(),
+        history,
+        str(user),
+        searchable,
+        conversation_id=str(body.conversation_id) if body.conversation_id else None,
     )
     return {"answer": answer, "error": answer == services.CHAT_ERROR}
 
 
 @app.post("/api/btw")
-def btw(body: BtwIn, _user: User) -> StreamingResponse:
+def btw(body: BtwIn, user: User) -> StreamingResponse:
     get_settings()
     from backend.btw_handler import handle_btw
 
+    conversation = str(body.conversation_id) if body.conversation_id else None
+
     def stream() -> Iterator[str]:
         try:
-            yield from handle_btw(body.query.strip())
+            yield from handle_btw(body.query.strip(), str(user), conversation)
         except Exception:
             logger.exception("Side-channel response failed")
             yield f"\n\n{services.CHAT_ERROR}"
@@ -505,7 +515,7 @@ def btw(body: BtwIn, _user: User) -> StreamingResponse:
 
 @app.post("/api/transcribe")
 async def transcribe(
-    _user: User,
+    user: User,
     audio: Annotated[UploadFile, File()],
     accuracy: Annotated[bool, Form()] = False,
 ) -> dict:
@@ -514,14 +524,22 @@ async def transcribe(
         raise HTTPException(status_code=404, detail="Audio input is disabled.")
     data = await audio.read(settings.max_audio_size_bytes + 1)
     try:
-        transcript = await asyncio.to_thread(
-            transcribe_audio,
-            data,
-            audio.filename or "recording.webm",
-            audio.content_type,
-            settings,
-            accuracy,
-        )
+        # The recording itself is not sent to Langfuse, only what was heard.
+        with trace(
+            "transcribe-question",
+            user_id=str(user),
+            metadata={"feature": "voice"},
+            input={"audio_bytes": len(data), "mime_type": audio.content_type},
+        ) as root:
+            transcript = await asyncio.to_thread(
+                transcribe_audio,
+                data,
+                audio.filename or "recording.webm",
+                audio.content_type,
+                settings,
+                accuracy,
+            )
+            root.update(output=transcript.text)
     except (TranscriptionError, ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return {"text": transcript.text}

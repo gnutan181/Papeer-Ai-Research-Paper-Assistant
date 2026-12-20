@@ -15,6 +15,8 @@ os.environ |= {
     "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test",
     "SENTRY_DSN": "",
     "OTEL_EXPORTER_OTLP_ENDPOINT": "",
+    "LANGFUSE_PUBLIC_KEY": "",
+    "LANGFUSE_SECRET_KEY": "",
     "ASSET_STORE": "local",
 }
 

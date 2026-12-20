@@ -51,6 +51,9 @@ class DocumentElement(BaseModel):
     parent_id: str | None = None
     table_markdown: str | None = None
     table_csv: str | None = None
+    # Passed the injection scan at upload. Same name as
+    # guardrails.SCANNED_AT_UPLOAD_KEY, which questions look for.
+    guardrail_scanned: bool = False
 
     @field_validator("bbox")
     @classmethod

@@ -148,6 +148,14 @@ class MultimodalStore:
                 self.settings.multimodal_collection, points=points, wait=True
             )
 
+    def mark_scanned(self, session_id: str, element_ids: list[str]) -> None:
+        """Remember that elements stored without an upload scan are safe."""
+        self.client.set_payload(
+            self.settings.multimodal_collection,
+            payload={"guardrail_scanned": True},
+            points=[point_id(session_id, element_id) for element_id in element_ids],
+        )
+
     def embed(
         self, elements: list[DocumentElement], asset_store: Any | None = None
     ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:

@@ -47,9 +47,9 @@ exposes the rails to the LangGraph graph, which stays the main workflow.
 
 | Point | What runs | On a hit |
 | --- | --- | --- |
-| Input (new `input_guard` node, before the router; also `/btw`) | Llama Prompt Guard 2 (injection / jailbreak) and `gpt-oss-safeguard-20b` (unsafe content), in parallel | Polite refusal; no router, retrieval, Tavily or LLM call runs |
-| Upload (`add_paper`, for files, URLs and ArXiv papers) | Prompt Guard 2 once on every page, split into overlapping windows that fit its 512-token limit; chunks are stored with `guardrail_scanned=true` | Flagged pages are left out of the index; an upload whose every page is flagged is refused; a scan that cannot finish stores nothing |
-| Retrieval (inside the retrieval tool, `web_search`, `web_fallback` and claim verification) | Prompt Guard 2 on every Tavily result and on any chunk not scanned at upload (figure captions, documents indexed before upload scans) | Chunk dropped and its source logged; the existing relevance grading, rewrite, web fallback and abstention handle what remains |
+| Input (`guarded_start` node, at the same time as routing and paper search; before anything else in `/btw`) | Llama Prompt Guard 2 (injection / jailbreak) and `gpt-oss-safeguard-20b` (unsafe content), in parallel | Polite refusal, sent without waiting for the search, whose result is dropped. No web search or answer starts before the verdict |
+| Upload (`add_paper`, for files, URLs and ArXiv papers) | Prompt Guard 2 once on every page, and once per page on figure, table and OCR text the pages do not contain, split into overlapping windows that fit its 512-token limit; the result is stored with `guardrail_scanned=true` | Flagged pages and elements are left out of the index; an upload whose every page is flagged is refused; a scan that cannot finish stores nothing |
+| Retrieval (inside the retrieval tool, `web_search`, `web_fallback` and claim verification) | Prompt Guard 2 on every Tavily result. Uploads are not scanned again; a figure or table stored before uploads were scanned completely is checked the first time it is found, and the verdict is stored | Chunk dropped and its source logged; the existing relevance grading, rewrite, web fallback and abstention handle what remains |
 | Output (`generate_answer`) | `validate_citations()` removes citations that do not match retrieved evidence, then `gpt-oss-safeguard-20b` checks the answer | Answer withheld |
 
 Llama Guard 4 was the original choice for content safety, but Groq
@@ -99,6 +99,24 @@ documents) through the graph's input and retrieval rails, prints the block
 rate on harmful cases, the false-block rate on safe cases and the added
 latency, and writes `eval/guardrail_results.json`. `--pace` spaces questions
 to respect the safety model's rate limit.
+
+## Tracing
+
+With `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` set,
+the API sends one [Langfuse](https://langfuse.com) trace per question. Without
+the keys nothing is sent. `PAPEER_ENV` becomes the Langfuse environment.
+
+| Trace | Contains |
+| --- | --- |
+| `answer-question` | Every graph step, model call, retrieval, web search and guardrail verdict |
+| `answer-side-question` | The same for `/btw` |
+| `transcribe-question` | The transcript; the recording itself is not sent |
+
+Traces carry the Supabase user id, the chat as the session, and the request's
+`correlation_id`, which also finds its log lines. Unlike the logs, **traces hold
+the question, the retrieved passages and the answer**. Email addresses and access
+keys are removed before anything is sent. Upload scans and `evaluate.py` are not
+traced. The code is in `backend/tracing.py`.
 
 ## Checks
 
