@@ -15,8 +15,7 @@ from backend.llm import make_llm
 from backend.models import BtwRouteDecision
 
 settings = load_settings()
-# Same construction as the main graph: request timeout, retries, and the
-# Portkey gateway when it is configured.
+# Same construction as the main graph: request timeout and retries.
 llm = make_llm(settings)
 
 

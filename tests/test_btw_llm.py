@@ -1,4 +1,4 @@
-"""/btw must use the shared LLM factory (timeout + Portkey), like the main graph."""
+"""/btw must use the shared LLM factory (timeout and retries), like the main graph."""
 
 from __future__ import annotations
 
@@ -39,16 +39,6 @@ def test_btw_no_longer_constructs_chatgroq_directly():
 
 
 def test_direct_groq_has_a_request_timeout():
-    model = llm_module.make_llm(_settings(portkey_api_key=""))
+    model = llm_module.make_llm(_settings())
     assert type(model).__name__ == "ChatGroq"
-    assert model.request_timeout == 45
-
-
-def test_portkey_gateway_is_used_when_configured():
-    model = llm_module.make_llm(
-        _settings(portkey_api_key="pk-test", portkey_provider="@production-groq")
-    )
-    assert type(model).__name__ == "ChatOpenAI"
-    assert str(model.openai_api_base).startswith(llm_module.PORTKEY_GATEWAY_URL)
-    assert model.default_headers["x-portkey-provider"] == "@production-groq"
     assert model.request_timeout == 45

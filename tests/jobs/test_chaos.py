@@ -169,7 +169,6 @@ def world(services, tmp_path, monkeypatch):
         "CHAOS_DIR": str(tmp_path),
         "GUARDRAILS_ENABLED": "false",
         "ENABLE_IMAGE_EMBEDDINGS": "false",
-        "PORTKEY_API_KEY": "",
         "QDRANT_COLLECTION": "papeer_chunks_v2",
         **{key: "test" for key in ("GROQ_API_KEY", "TAVILY_API_KEY", "QDRANT_API_KEY")},
     }

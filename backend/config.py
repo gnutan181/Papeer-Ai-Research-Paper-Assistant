@@ -53,9 +53,6 @@ class Settings:
     groq_model: str = "llama-3.3-70b-versatile"
     qdrant_collection: str = "papeer_chunks_v2"
     multimodal_collection: str = "papeer_multimodal_v1"
-    portkey_api_key: str = ""
-    portkey_provider: str = ""
-    portkey_config: str = ""
     asset_store: str = "local"
     local_asset_dir: str = "./data/assets"
     r2_endpoint_url: str = ""
@@ -154,9 +151,6 @@ def load_settings() -> Settings:
             multimodal_collection=os.getenv(
                 "MULTIMODAL_QDRANT_COLLECTION", "papeer_multimodal_v1"
             ).strip(),
-            portkey_api_key=os.getenv("PORTKEY_API_KEY", "").strip(),
-            portkey_provider=os.getenv("PORTKEY_PROVIDER", "").strip(),
-            portkey_config=os.getenv("PORTKEY_CONFIG", "").strip(),
             asset_store=os.getenv("ASSET_STORE", "local").strip().lower(),
             local_asset_dir=os.getenv("LOCAL_ASSET_DIR", "./data/assets").strip(),
             r2_endpoint_url=os.getenv("R2_ENDPOINT_URL", "").strip(),

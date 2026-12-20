@@ -100,15 +100,7 @@ rate on harmful cases, the false-block rate on safe cases and the added
 latency, and writes `eval/guardrail_results.json`. `--pace` spaces questions
 to respect the safety model's rate limit.
 
-## Portkey routing
-
-Set `PORTKEY_API_KEY` to send every LLM call (router, retrieval expansion,
-grading, rewriting, verification, and generation) through Portkey. Set
-`PORTKEY_PROVIDER` to a saved Model Catalog provider such as
-`@production-groq`. Production Portkey policies commonly block the inline
-value `groq`; when no saved `@slug` is configured Papeer safely uses direct
-Groq instead. `PORTKEY_CONFIG` is optional and can select a Portkey
-retry/fallback/cache policy.
+## Checks
 
 Run checks with `uv run pytest -q` and `uv run ruff check backend tests`, and
 `npm run typecheck` in `frontend/`.
