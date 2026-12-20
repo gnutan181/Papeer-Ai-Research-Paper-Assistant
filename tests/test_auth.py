@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from jwt import PyJWKClientConnectionError
 
 from backend import config
-from backend.auth import SupabaseAuth
+from backend.auth import Principal, SupabaseAuth
 from backend.config import ConfigurationError, ServerSettings, load_server_settings
 
 PROJECT = "https://project.supabase.co"
@@ -42,12 +42,18 @@ def _token(key=KEY, algorithm="ES256", **changes):
 
 def _refused(auth, token, status=401):
     with pytest.raises(HTTPException) as caught:
-        auth.user_id(token)
+        auth.verify(token)
     assert caught.value.status_code == status
 
 
 def test_a_valid_token_gives_the_user_id():
-    assert _auth().user_id(_token()) == USER
+    assert _auth().verify(_token()) == Principal(USER)
+
+
+def test_only_server_controlled_metadata_makes_an_admin():
+    assert _auth().verify(_token(app_metadata={"role": "admin"})).is_admin
+    assert not _auth().verify(_token(user_metadata={"role": "admin"})).is_admin
+    assert not _auth().verify(_token(role="admin")).is_admin
 
 
 @pytest.mark.parametrize(
@@ -75,8 +81,8 @@ def test_forged_tokens_are_refused():
 
 def test_legacy_secret_accepts_only_its_own_tokens():
     auth = _auth(SECRET)
-    assert auth.user_id(_token(key=SECRET, algorithm="HS256")) == USER
-    assert auth.user_id(_token()) == USER  # a project in the middle of migrating
+    assert auth.verify(_token(key=SECRET, algorithm="HS256")).user_id == USER
+    assert auth.verify(_token()).user_id == USER  # a project in the middle of migrating
     _refused(auth, _token(key="another-secret-that-is-long-enough-too", algorithm="HS256"))
 
 
