@@ -140,7 +140,9 @@ def load_settings() -> Settings:
             "Missing required configuration: " + ", ".join(missing)
         )
     parsed = urlparse(values["qdrant_url"])
-    if parsed.scheme != "https" or not parsed.netloc:
+    # Plain HTTP only for a Qdrant on this computer (compose.yaml).
+    local = parsed.hostname in {"localhost", "127.0.0.1"}
+    if not parsed.netloc or (parsed.scheme != "https" and not local):
         raise ConfigurationError("QDRANT_URL must be a valid HTTPS URL.")
     try:
         settings = Settings(
@@ -215,7 +217,35 @@ class ServerSettings:
     # Only for older Supabase projects that still sign tokens with HS256.
     supabase_jwt_secret: str = ""
     max_documents_per_user: int = 50
-    max_active_jobs_per_user: int = 10
+    max_active_jobs_per_user: int = 10  # waiting or running
+    max_running_jobs_per_user: int = 2  # in Redis or in a worker
+    max_queue_depth: int = 500  # unfinished jobs of all users
+    job_max_attempts: int = 6
+    job_deadline_seconds: int = 24 * 60 * 60  # from the first attempt
+    job_time_limit_seconds: int = 45 * 60  # of one attempt
+    retry_max_delay_seconds: int = 15 * 60
+    dispatch_idle_seconds: int = 300
+    metrics_token: str = ""  # empty: /api/metrics does not exist
+
+
+_SERVER_LIMITS = {
+    "max_documents_per_user": 50,
+    "max_active_jobs_per_user": 10,
+    "max_running_jobs_per_user": 2,
+    "max_queue_depth": 500,
+    "job_max_attempts": 6,
+    "job_deadline_seconds": 24 * 60 * 60,
+    "job_time_limit_seconds": 45 * 60,
+    "retry_max_delay_seconds": 15 * 60,
+    "dispatch_idle_seconds": 300,
+}
+
+
+def _positive(name: str, default: int) -> int:
+    value = int(os.getenv(name.upper()) or default)
+    if value < 1:
+        raise ValueError(f"{name.upper()} must be at least 1.")
+    return value
 
 
 def normalize_database_url(url: str) -> str:
@@ -272,8 +302,8 @@ def load_server_settings() -> ServerSettings:
             supabase_url=f"{supabase.scheme}://{supabase.netloc}",
             supabase_publishable_key=required["SUPABASE_PUBLISHABLE_KEY"],
             supabase_jwt_secret=os.getenv("SUPABASE_JWT_SECRET", "").strip(),
-            max_documents_per_user=int(os.getenv("MAX_DOCUMENTS_PER_USER") or 50),
-            max_active_jobs_per_user=int(os.getenv("MAX_ACTIVE_JOBS_PER_USER") or 10),
+            metrics_token=os.getenv("METRICS_TOKEN", "").strip(),
+            **{name: _positive(name, default) for name, default in _SERVER_LIMITS.items()},
         )
     except ValueError as exc:
         raise ConfigurationError("Invalid Papeer configuration value.") from exc

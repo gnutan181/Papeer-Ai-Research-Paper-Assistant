@@ -106,6 +106,22 @@ def parse_url_list(text: str, settings: Settings) -> list[str]:
 MAX_REDIRECTS = 5
 
 
+MAX_WEB_PAGE_BYTES = 10 * 1024 * 1024
+
+
+def _read_limited(response: requests.Response) -> None:
+    """Load the body, but give up on one that is too large."""
+    body = bytearray()
+    for part in response.iter_content(64 * 1024):
+        body += part
+        if len(body) > MAX_WEB_PAGE_BYTES:
+            response.close()
+            raise ValidationError(
+                f"Web pages must be {MAX_WEB_PAGE_BYTES // 1024**2} MB or smaller."
+            )
+    response._content = bytes(body)
+
+
 class PublicUrlSession(requests.Session):
     """A requests session that refuses to contact non-public hosts.
 
@@ -122,4 +138,8 @@ class PublicUrlSession(requests.Session):
 
     def send(self, request, **kwargs):
         validate_public_url(request.url)
-        return super().send(request, **kwargs)
+        kwargs["stream"] = True
+        response = super().send(request, **kwargs)
+        if not response.is_redirect and not response._content_consumed:
+            _read_limited(response)
+        return response

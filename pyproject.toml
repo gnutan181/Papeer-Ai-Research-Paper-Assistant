@@ -38,6 +38,10 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "pyjwt[crypto]>=2.10,<3",
     "celery[redis]>=5.5,<6",
+    "opentelemetry-sdk>=1.30,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.30,<2",
+    "sentry-sdk>=2.20,<3",
+    "numpy>=2,<3",
 ]
 
 [dependency-groups]
@@ -54,7 +58,11 @@ evaluation = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-markers = ["integration: needs PostgreSQL and Redis from compose.yaml"]
+addopts = "-m 'not chaos'"
+markers = [
+    "integration: needs PostgreSQL and Redis from compose.yaml",
+    "chaos: kills real processes and services; run with -m chaos",
+]
 
 # The default Linux wheels bundle CUDA (several GB). Servers run on CPU.
 [[tool.uv.index]]

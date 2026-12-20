@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
+import uuid
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
+
+
+def is_missing(exc: BaseException) -> bool:
+    """Whether a get() failed because there is no such object."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    response = getattr(exc, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    return code in {"404", "NoSuchKey", "NotFound"}
 
 
 class AssetStore(Protocol):
     def put(
         self, data: bytes, key: str | None = None, content_type: str = "image/png"
     ) -> str: ...
+    def put_file(self, file: BinaryIO, key: str, content_type: str) -> None: ...
+    def download(self, key: str, target: Path) -> None: ...
     def get(self, key: str) -> bytes: ...
     def delete(self, key: str) -> None: ...
     def get_access_url(self, key: str) -> str: ...
@@ -36,8 +49,29 @@ class LocalAssetStore:
         key = key or f"{hashlib.sha256(data).hexdigest()}.bin"
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        # Never leave half a file behind for a reader or after a crash.
+        partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+        try:
+            partial.write_bytes(data)
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
         return key
+
+    def put_file(self, file: BinaryIO, key: str, content_type: str) -> None:
+        del content_type
+        path = self._path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+        try:
+            with partial.open("wb") as target:
+                shutil.copyfileobj(file, target)
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def download(self, key: str, target: Path) -> None:
+        shutil.copyfile(self._path(key), target)
 
     def get(self, key: str) -> bytes:
         return self._path(key).read_bytes()
@@ -87,6 +121,15 @@ class R2AssetStore:
             Bucket=self.bucket, Key=key, Body=data, ContentType=content_type
         )
         return key
+
+    def put_file(self, file: BinaryIO, key: str, content_type: str) -> None:
+        """Stream a file, without loading it into memory."""
+        self.client.upload_fileobj(
+            file, self.bucket, key, ExtraArgs={"ContentType": content_type}
+        )
+
+    def download(self, key: str, target: Path) -> None:
+        self.client.download_file(self.bucket, key, str(target))
 
     def get(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()

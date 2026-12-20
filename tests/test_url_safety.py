@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import socket
 from dataclasses import replace
 
@@ -151,10 +152,12 @@ class FakeAdapter(requests.adapters.BaseAdapter):
         status, headers = self.routes[request.url]
         response = requests.Response()
         response.status_code = status
-        response.headers.update(headers)
+        response.headers.update({k: v for k, v in headers.items() if k != "body"})
         response.url = request.url
         response.request = request
-        response._content = b"<html><title>ok</title><body>hello</body></html>"
+        response.raw = io.BytesIO(
+            headers.get("body", b"<html><title>ok</title><body>hello</body></html>")
+        )
         return response
 
     def close(self):
@@ -233,8 +236,10 @@ def test_load_webpage_uses_the_validating_session(monkeypatch):
     captured = {}
 
     class FakeLoader:
-        def __init__(self, url, session=None, requests_kwargs=None):
-            captured.update(url=url, session=session, kwargs=requests_kwargs)
+        def __init__(self, url, session=None, requests_kwargs=None, raise_for_status=False):
+            captured.update(
+                url=url, session=session, kwargs=requests_kwargs, strict=raise_for_status
+            )
 
         def load(self):
             from langchain_core.documents import Document
@@ -245,4 +250,27 @@ def test_load_webpage_uses_the_validating_session(monkeypatch):
     docs = paper_loader.load_webpage("https://example.com/paper")
     assert isinstance(captured["session"], PublicUrlSession)
     assert captured["kwargs"]["timeout"] == 30
+    assert captured["strict"]
     assert docs and docs[0].metadata["title"] == "Page"
+
+
+def test_huge_pages_are_refused(monkeypatch):
+    monkeypatch.setattr(validators, "validate_public_url", lambda url: url)
+    monkeypatch.setattr(validators, "MAX_WEB_PAGE_BYTES", 1000)
+    session = PublicUrlSession()
+    pages = {"https://a.example/": (200, {}), "https://b.example/": (200, {"body": b"x" * 1001})}
+    session.mount("https://", FakeAdapter(pages))
+    assert "hello" in session.get("https://a.example/").text
+    with pytest.raises(validators.ValidationError, match="smaller"):
+        session.get("https://b.example/")
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_error_pages_are_not_loaded_as_articles(monkeypatch, status):
+    monkeypatch.setattr(validators, "validate_public_url", lambda url: url)
+    monkeypatch.setattr(paper_loader, "validate_public_url", lambda url: url)
+    session = PublicUrlSession()
+    session.mount("https://", FakeAdapter({"https://a.example/": (status, {})}))
+    monkeypatch.setattr(paper_loader, "PublicUrlSession", lambda: session)
+    with pytest.raises(requests.HTTPError):
+        paper_loader.load_webpage("https://a.example/")

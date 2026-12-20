@@ -21,7 +21,11 @@ from langchain_community.document_loaders import (
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from backend.ingestion.validators import PublicUrlSession, validate_public_url
+from backend.ingestion.validators import (
+    PublicUrlSession,
+    ValidationError,
+    validate_public_url,
+)
 
 _ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5}(?:v\d+)?)")
 
@@ -116,10 +120,14 @@ def load_webpage(url: str) -> list[Document]:
     session = PublicUrlSession()
     session.headers["User-Agent"] = os.environ["USER_AGENT"]
     docs = WebBaseLoader(
-        url, session=session, requests_kwargs={"timeout": 30}
+        # Otherwise the text of an error page would be indexed as the article.
+        url, session=session, requests_kwargs={"timeout": 30}, raise_for_status=True
     ).load()
     title = (docs[0].metadata.get("title") or url) if docs else url
     return _contextual_chunks(docs, title)
+
+
+MAX_ARXIV_BYTES = 50 * 1024 * 1024
 
 
 def _extract_arxiv_id(query: str) -> str | None:
@@ -156,7 +164,9 @@ def _load_arxiv_by_id(arxiv_id: str) -> list[Document]:
     """Download and chunk an ArXiv paper PDF by its bare ID."""
     pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
     with urllib.request.urlopen(pdf_url, timeout=60) as resp:
-        pdf_bytes = resp.read()
+        pdf_bytes = resp.read(MAX_ARXIV_BYTES + 1)
+    if len(pdf_bytes) > MAX_ARXIV_BYTES:
+        raise ValidationError(f"ArXiv papers must be {MAX_ARXIV_BYTES // 1024**2} MB or smaller.")
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
