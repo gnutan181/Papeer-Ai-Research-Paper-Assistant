@@ -171,7 +171,7 @@ bucket and an API token with Object Read & Write on it, then set
 the API's hourly cleanup. Add a one-day R2 lifecycle rule on `documents/` as a
 backstop for when the API is not running. The API refuses to serve requests if
 the R2 settings are incomplete.
-The full variable list and safe defaults are in `.env.example`.
+The full variable list and safe defaults are in `.env.example`; `docs/ENVIRONMENT.md` says which service reads each one.
 
 The UI is a Next.js 15 app in `frontend/`. It talks to the FastAPI server in
 `backend/api.py`, which runs the graph, ingestion and guardrails. Start both
