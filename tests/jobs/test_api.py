@@ -6,6 +6,7 @@ import uuid
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from backend import api, auth, metrics, providers, services
@@ -156,6 +157,19 @@ def test_a_database_outage_is_a_503(client, user, monkeypatch):
     assert client.get("/api/health/live").status_code == 200
 
 
+def test_missing_tables_are_named_in_the_log(client, system, user, caplog):
+    with system.sessions.begin() as db:
+        db.execute(text("ALTER TABLE ingestion_jobs RENAME TO hidden"))
+    try:
+        assert client.get("/api/documents", headers=_as(user)).status_code == 503
+        ready = client.get("/api/health/ready")
+        assert (ready.status_code, ready.json()["database"]) == (503, "tables missing")
+    finally:
+        with system.sessions.begin() as db:
+            db.execute(text("ALTER TABLE hidden RENAME TO ingestion_jobs"))
+    assert caplog.text.count("alembic upgrade head") == 2
+
+
 def test_overload_is_a_503_with_retry_after(client, user, limits):
     limits(max_queue_depth=1)
     assert _upload(client, user).status_code == 202
@@ -259,7 +273,7 @@ def test_metrics(client, system, user, monkeypatch):
     providers.announce_worker("w", 2)
     providers.record_usage("groq", "m", calls=1, input_tokens=2_000_000, rate_limited=1)
     monkeypatch.setenv("MODEL_PRICES", '{"m": [0.5, 1]}')
-    text = client.get("/api/metrics", headers=_as("m" * 20)).text
+    page = client.get("/api/metrics", headers=_as("m" * 20)).text
     for line in (
         'papeer_jobs{status="PENDING",phase="prepare"} 1.0',
         'papeer_jobs_finished_24h{status="COMPLETED"} 1.0',
@@ -270,9 +284,9 @@ def test_metrics(client, system, user, monkeypatch):
         'papeer_provider_cost_usd_today{model="m"} 1.0',
         "papeer_redis_up 1.0",
     ):
-        assert line in text, text
-    assert 'stage_duration_seconds_24h{stage="PARSING"' in text
-    names = [line.split("{")[0].split(" ")[0] for line in text.splitlines() if line[0] != "#"]
+        assert line in page, page
+    assert 'stage_duration_seconds_24h{stage="PARSING"' in page
+    names = [line.split("{")[0].split(" ")[0] for line in page.splitlines() if line[0] != "#"]
     assert len([name for name, _ in itertools.groupby(names)]) == len(set(names))
     monkeypatch.setattr(providers, "usage_today", lambda: 1 / 0)
     assert "papeer_redis_up 0.0" in metrics.render(system.sessions)

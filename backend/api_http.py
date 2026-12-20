@@ -10,7 +10,7 @@ from collections.abc import Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -29,6 +29,7 @@ REQUEST_ID_HEADER = "X-Request-ID"
 # Requests other than files and recordings are smaller than this.
 SMALL_BODY_BYTES = 1024 * 1024
 UNAVAILABLE = "Papeer is temporarily unavailable. Please try again later."
+MISSING_TABLE_OR_COLUMN = {"42P01", "42703"}
 _CODES = {
     401: "unauthenticated",
     403: "forbidden",
@@ -127,6 +128,13 @@ def add_error_handlers(app: FastAPI) -> None:
     async def database_down(_request: Request, exc: Exception) -> JSONResponse:
         logger.error("The database is unavailable", exc_info=exc)
         return _error(503, "unavailable", UNAVAILABLE, {"Retry-After": "10"})
+
+    @app.exception_handler(ProgrammingError)
+    async def wrong_tables(_request: Request, exc: ProgrammingError) -> JSONResponse:
+        if getattr(exc.orig, "sqlstate", None) not in MISSING_TABLE_OR_COLUMN:
+            return await unhandled(_request, exc)
+        logger.error("Database tables are missing or old. Run: uv run alembic upgrade head")
+        return _error(503, "unavailable", UNAVAILABLE)
 
     @app.exception_handler(Exception)
     async def unhandled(_request: Request, exc: Exception) -> JSONResponse:

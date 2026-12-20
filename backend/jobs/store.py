@@ -295,8 +295,9 @@ class JobStore:
             ]
 
     def ping(self) -> None:
+        """Raises when the database is unreachable or its tables are missing."""
         with self._sessions() as db:
-            db.execute(text("SELECT 1"))
+            db.execute(select(Job.id).limit(1))
 
     # ── User actions ──────────────────────────────────────────────────────────
 

@@ -24,6 +24,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import ProgrammingError
 
 from backend import providers, services
 from backend.api_http import RequestContext, add_error_handlers
@@ -235,6 +236,9 @@ def ready() -> JSONResponse:
         try:
             check()
             checks[name] = "ok"
+        except ProgrammingError:
+            logger.error("Database tables are missing or old. Run: uv run alembic upgrade head")
+            checks[name] = "tables missing"
         except Exception as exc:  # noqa: BLE001
             logger.warning("Check of %s failed (%s)", name, type(exc).__name__)
             checks[name] = "unavailable"
