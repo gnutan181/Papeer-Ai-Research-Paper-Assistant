@@ -67,6 +67,7 @@ class ClaimKind(enum.Enum):
 class Claim:
     kind: ClaimKind
     ingestion: Ingestion | None = None
+    source_type: SourceType | None = None
     retry_after: int = 0
 
 
@@ -333,7 +334,7 @@ class Repository:
             ingestion.lease_expires_at = func.now() + timedelta(seconds=lease_seconds)
             session.flush()
             session.refresh(ingestion)
-            return Claim(ClaimKind.CLAIMED, ingestion)
+            return Claim(ClaimKind.CLAIMED, ingestion, SourceType(document.source_type))
 
     def extend_lease(self, claimed: Ingestion, lease_seconds: int) -> bool:
         with self._sessions.begin() as session:
