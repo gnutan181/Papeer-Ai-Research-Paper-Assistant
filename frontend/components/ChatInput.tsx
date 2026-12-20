@@ -5,10 +5,11 @@
 // anything is sent.
 
 import { useRef, useState } from "react";
-import { api, type Notice } from "@/lib/api";
+import type { Api, Notice } from "@/lib/api";
 import { Notices } from "./Notices";
 
 type Props = {
+  api: Api;
   disabled: boolean;
   audioEnabled: boolean;
   maxAudioMb: number;
@@ -16,7 +17,7 @@ type Props = {
   onSend: (text: string) => void;
 };
 
-export function ChatInput({ disabled, audioEnabled, maxAudioMb, accuracyStt, onSend }: Props) {
+export function ChatInput({ api, disabled, audioEnabled, maxAudioMb, accuracyStt, onSend }: Props) {
   const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);

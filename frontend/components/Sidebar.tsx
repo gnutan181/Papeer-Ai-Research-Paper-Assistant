@@ -2,20 +2,24 @@
 
 // The left panel: transcription toggle,
 // Clear chat, Delete my documents, Upload Files, Web Pages, ArXiv Papers,
-// and the Loaded Documents list.
+// and the Loaded Documents list (with status, retry and delete in the cloud).
 
 import { useRef, useState } from "react";
-import { api, type AppConfig, type Notice } from "@/lib/api";
+import type { Api, AppConfig, DocumentEntry, Notice } from "@/lib/api";
+import { DocumentList } from "./DocumentList";
 import { Notices } from "./Notices";
 
 type Props = {
+  api: Api;
   config: AppConfig;
-  titles: string[] | null;
+  documents: DocumentEntry[] | null;
   accuracyStt: boolean;
   onAccuracyChange: (value: boolean) => void;
   onClearChat: () => void;
   onDocumentsChanged: () => void;
   onDocumentsDeleted: () => void;
+  /** True when it handled the error (an expired session). */
+  onError: (error: unknown) => boolean;
 };
 
 const failed = (error: unknown): Notice[] => [
@@ -23,7 +27,7 @@ const failed = (error: unknown): Notice[] => [
 ];
 
 export function Sidebar(props: Props) {
-  const { config, titles } = props;
+  const { api, config } = props;
   const [busy, setBusy] = useState<string | null>(null);
   const [deleteNotices, setDeleteNotices] = useState<Notice[]>([]);
   const [fileNotices, setFileNotices] = useState<Notice[]>([]);
@@ -41,7 +45,7 @@ export function Sidebar(props: Props) {
     try {
       show(await action());
     } catch (error) {
-      show(failed(error));
+      if (!props.onError(error)) show(failed(error));
     } finally {
       setBusy(null);
       props.onDocumentsChanged();
@@ -86,7 +90,7 @@ export function Sidebar(props: Props) {
             setDeleteNotices([{ level: "success", text: result.message }]);
             props.onDocumentsDeleted();
           } catch (error) {
-            setDeleteNotices(failed(error));
+            if (!props.onError(error)) setDeleteNotices(failed(error));
           } finally {
             setBusy(null);
           }
@@ -98,7 +102,11 @@ export function Sidebar(props: Props) {
 
       <hr />
       <h2>📄 Documents</h2>
-      <p className="caption">Anonymous uploads are automatically deleted after 24 hours.</p>
+      <p className="caption">
+        {api.cloud
+          ? "Your documents are private to your account and kept until you delete them."
+          : "Anonymous uploads are automatically deleted after 24 hours."}
+      </p>
 
       <h3>Upload Files</h3>
       <label
@@ -162,9 +170,9 @@ export function Sidebar(props: Props) {
           });
         }}
       >
-        {busy === "files" ? "Processing files…" : "Add Files"}
+        {busy === "files" ? (api.cloud ? "Uploading files…" : "Processing files…") : "Add Files"}
       </button>
-      {busy === "files" && (
+      {busy === "files" && !api.cloud && (
         <p className="caption">Large PDFs can take a few minutes to parse. You can keep chatting meanwhile.</p>
       )}
       <Notices items={fileNotices} />
@@ -227,17 +235,12 @@ export function Sidebar(props: Props) {
 
       <hr />
       <h3>Loaded Documents</h3>
-      {titles === null ? (
-        <p className="caption">Document list is temporarily unavailable.</p>
-      ) : titles.length ? (
-        <ul className="doc-list">
-          {titles.map((title) => (
-            <li key={title}>{title}</li>
-          ))}
-        </ul>
-      ) : (
-        <p className="caption">No documents loaded yet.</p>
-      )}
+      <DocumentList
+        api={api}
+        documents={props.documents}
+        onChanged={props.onDocumentsChanged}
+        onError={props.onError}
+      />
     </aside>
   );
 }

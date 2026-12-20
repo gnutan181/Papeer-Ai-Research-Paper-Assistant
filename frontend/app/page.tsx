@@ -4,46 +4,105 @@
 // Normal questions go through the grounded RAG graph (/api/chat).
 // Messages starting with "/btw" go to the quick side channel (/api/btw),
 // which streams its answer and is never added to the grounded history.
+// Against the cloud API the page first asks the user to sign in.
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type AppConfig, type ChatMessage } from "@/lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createApi,
+  isBusy,
+  loadConfig,
+  setAuth,
+  SignInRequired,
+  type AppConfig,
+  type ChatMessage,
+  type DocumentEntry,
+} from "@/lib/api";
+import { Auth } from "@/lib/auth";
 import { ChatInput } from "@/components/ChatInput";
 import { Message } from "@/components/Message";
 import { Notices } from "@/components/Notices";
 import { Sidebar } from "@/components/Sidebar";
+import { SignIn } from "@/components/SignIn";
 
 const CHAT_ERROR = "I could not answer that right now. Please try again.";
+// How often the cloud document list is refreshed while a worker is busy.
+const POLL_MS = 4000;
 
 type Shown = ChatMessage & { error?: boolean };
 
 export default function Home() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
-  const [titles, setTitles] = useState<string[] | null>([]);
+  const [auth, setAuthState] = useState<Auth | null>(null);
+  const [signedIn, setSignedIn] = useState(false);
+  const [signInMessage, setSignInMessage] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<DocumentEntry[] | null>([]);
   const [messages, setMessages] = useState<Shown[]>([]);
   const [thinking, setThinking] = useState(false);
   const [streamingIndex, setStreamingIndex] = useState<number | null>(null);
   const [accuracyStt, setAccuracyStt] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
 
+  const api = useMemo(() => (config ? createApi(config) : null), [config]);
+
+  /** Any call can find the session expired; then show the sign-in page. */
+  const needsSignIn = useCallback((error: unknown) => {
+    if (!(error instanceof SignInRequired)) return false;
+    setSignedIn(false);
+    setSignInMessage(error.message);
+    setMessages([]);
+    return true;
+  }, []);
+
   const refreshDocuments = useCallback(async () => {
+    if (!api) return;
     try {
-      setTitles((await api.documents()).titles);
-    } catch {
-      setTitles(null);
+      setDocuments(await api.documents());
+    } catch (error) {
+      if (!needsSignIn(error)) setDocuments(null);
     }
+  }, [api, needsSignIn]);
+
+  useEffect(() => {
+    (async () => {
+      let loaded: AppConfig;
+      try {
+        loaded = await loadConfig();
+      } catch (error) {
+        setConfigError(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      if (loaded.mode === "cloud" && loaded.auth) {
+        const created = new Auth(loaded.auth);
+        setAuth(created);
+        setAuthState(created);
+        setSignInMessage(await created.completeSignIn());
+        setSignedIn(created.signedIn);
+      } else {
+        setSignedIn(true); // the local API is anonymous
+      }
+      setConfig(loaded);
+    })();
   }, []);
 
   useEffect(() => {
-    api.config().then(setConfig, (error: Error) => setConfigError(error.message));
-    void refreshDocuments();
-  }, [refreshDocuments]);
+    if (signedIn) void refreshDocuments();
+  }, [signedIn, refreshDocuments]);
+
+  // Cloud documents are processed by a worker: follow them until they settle.
+  const working = documents?.some((doc) => isBusy(doc.status)) ?? false;
+  useEffect(() => {
+    if (!signedIn || !working) return;
+    const timer = setInterval(() => void refreshDocuments(), POLL_MS);
+    return () => clearInterval(timer);
+  }, [signedIn, working, refreshDocuments]);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, thinking]);
 
   async function send(prompt: string) {
+    if (!api) return;
     const isBtw = prompt.trim().toLowerCase().startsWith("/btw");
     if (isBtw) {
       const query = prompt.trim().slice(4).trim();
@@ -63,8 +122,8 @@ export default function Home() {
       setStreamingIndex(answerIndex);
       try {
         await api.btw(query, (text) => update(text));
-      } catch {
-        update(CHAT_ERROR, true);
+      } catch (error) {
+        if (!needsSignIn(error)) update(CHAT_ERROR, true);
       } finally {
         setThinking(false);
         setStreamingIndex(null);
@@ -81,8 +140,10 @@ export default function Home() {
         ...list,
         { role: "assistant", content: result.answer || "No response generated.", error: result.error },
       ]);
-    } catch {
-      setMessages((list) => [...list, { role: "assistant", content: CHAT_ERROR, error: true }]);
+    } catch (error) {
+      if (!needsSignIn(error)) {
+        setMessages((list) => [...list, { role: "assistant", content: CHAT_ERROR, error: true }]);
+      }
     } finally {
       setThinking(false);
     }
@@ -95,13 +156,26 @@ export default function Home() {
       </main>
     );
   }
-  if (!config) return <main className="main loading">Loading…</main>;
+  if (!config || !api) return <main className="main loading">Loading…</main>;
+  if (auth && !signedIn) {
+    return (
+      <SignIn
+        auth={auth}
+        message={signInMessage}
+        onSignedIn={() => {
+          setSignInMessage(null);
+          setSignedIn(true);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="layout">
       <Sidebar
+        api={api}
         config={config}
-        titles={titles}
+        documents={documents}
         accuracyStt={accuracyStt}
         onAccuracyChange={setAccuracyStt}
         onClearChat={() => setMessages([])}
@@ -110,8 +184,24 @@ export default function Home() {
           setMessages([]);
           void refreshDocuments();
         }}
+        onError={needsSignIn}
       />
       <main className="main">
+        {auth && (
+          <div className="account">
+            <span className="caption">Signed in as {auth.displayName ?? "you"}</span>
+            <button
+              className="button secondary"
+              onClick={() => {
+                auth.signOut(); // leaves the page with Cognito
+                setMessages([]);
+                setSignedIn(false);
+              }}
+            >
+              Sign out
+            </button>
+          </div>
+        )}
         <h1>📚 Papeer — Research Paper Assistant</h1>
         <p>
           Ask questions about your uploaded papers, verify claims against current literature, or
@@ -136,6 +226,7 @@ export default function Home() {
         </div>
 
         <ChatInput
+          api={api}
           disabled={thinking}
           audioEnabled={config.enable_audio_input}
           maxAudioMb={config.max_audio_size_mb}

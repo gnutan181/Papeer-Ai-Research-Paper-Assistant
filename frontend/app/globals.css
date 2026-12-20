@@ -230,6 +230,29 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 .row input { flex: 1; }
 .review .row .button { flex: 1; }
 
+/* Signed-in account bar and sign-in page (cloud API only) */
+.account { display: flex; justify-content: flex-end; align-items: center; gap: 0.75rem; }
+.sign-in { justify-content: center; gap: 1rem; max-width: 520px; }
+.sign-in .button { align-self: flex-start; }
+.dev-user { display: flex; flex-direction: column; gap: 0.25rem; }
+.dev-user input {
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: inherit;
+}
+
+/* Cloud document list: status and actions per document */
+.doc-list.cloud { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+.doc-row { display: flex; gap: 0.5rem; align-items: baseline; justify-content: space-between; }
+.doc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.doc-actions { display: flex; gap: 0.4rem; margin-top: 0.2rem; }
+.doc-actions .button { padding: 0.15rem 0.55rem; font-size: 0.85rem; }
+.status { flex-shrink: 0; font-size: 0.75rem; padding: 0.05rem 0.45rem; border-radius: 999px; background: #fff; border: 1px solid var(--border); }
+.status-ready { background: #dff5e3; color: #1e6b33; border-color: transparent; }
+.status-failed { background: #fde4e4; color: #8a1c1c; border-color: transparent; }
+.status-queued, .status-processing, .status-pending_upload { background: #e3eefc; color: #1c4e8a; border-color: transparent; }
+
 @media (max-width: 800px) {
   .layout { flex-direction: column; }
   .sidebar { width: 100%; height: auto; position: static; }
