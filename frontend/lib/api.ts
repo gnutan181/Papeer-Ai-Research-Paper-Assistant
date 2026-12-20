@@ -15,20 +15,48 @@ export type AppConfig = {
   max_urls_per_request: number;
 };
 
-export type Status = "QUEUED" | "PROCESSING" | "READY" | "FAILED";
+export type Status =
+  | "PENDING"
+  | "QUEUED"
+  | "PROCESSING"
+  | "RETRYING"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED"
+  | "DEAD_LETTERED";
+export type Stage =
+  | "DOWNLOADING"
+  | "PARSING"
+  | "CHUNKING"
+  | "EMBEDDING"
+  | "INDEXING"
+  | "FINALIZING";
 
-export type Document = {
-  id: string;
-  title: string;
-  source_type: "upload" | "url" | "arxiv";
+export type Job = {
+  job_id: string;
   status: Status;
+  current_stage: Stage | null;
+  /** Real units of the current stage, when it has any. */
+  progress: { done: number; total: number } | null;
   error_message: string | null;
-  warnings: string[];
 };
 
-type Added = { document: Document; created: boolean };
+export type Document = {
+  document_id: string;
+  title: string;
+  source_type: "upload" | "url" | "arxiv";
+  version: number;
+  searchable_version: number | null;
+  warnings: string[];
+  job: Job;
+};
 
-export const isBusy = (doc: Document) => doc.status === "QUEUED" || doc.status === "PROCESSING";
+type Added = { title: string; status: Status; created: boolean };
+
+export const isBusy = ({ job }: Document) =>
+  ["PENDING", "QUEUED", "PROCESSING", "RETRYING"].includes(job.status);
+export const canRetry = ({ job }: Document) =>
+  ["FAILED", "CANCELLED", "DEAD_LETTERED"].includes(job.status);
 
 const UNAVAILABLE = "Papeer is temporarily unavailable. Please try again later.";
 
@@ -69,7 +97,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(detail);
   }
-  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
@@ -81,12 +108,29 @@ function postJson<T>(path: string, body: unknown): Promise<T> {
   });
 }
 
-function addedNotice({ document, created }: Added, name = document.title): Notice {
+function addedNotice({ title, status, created }: Added, name = title): Notice {
   if (created) return { level: "success", text: `Added ${name}. Processing in the background.` };
-  if (document.status === "FAILED") {
-    return { level: "warning", text: `${name} was added before and failed. Use Retry in the list.` };
+  if (["FAILED", "CANCELLED", "DEAD_LETTERED"].includes(status)) {
+    return { level: "warning", text: `${name} was added before. Use Retry in the list.` };
   }
   return { level: "info", text: `${name} is already in your documents.` };
+}
+
+/** Uploads one file. The key makes a repeated request return the same job, so
+ *  trying again after a lost connection is safe. */
+async function uploadFile(path: string, file: File): Promise<Added> {
+  const headers = { "Idempotency-Key": crypto.randomUUID() };
+  const attempt = () => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<Added>(path, { method: "POST", body: form, headers });
+  };
+  try {
+    return await attempt();
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error; // the server answered
+    return attempt();
+  }
 }
 
 export const api = {
@@ -99,11 +143,8 @@ export const api = {
   async uploadFiles(files: File[]): Promise<Notice[]> {
     const notices: Notice[] = [];
     for (const file of files) {
-      const form = new FormData();
-      form.append("file", file);
       try {
-        const added = await request<Added>("/api/documents/files", { method: "POST", body: form });
-        notices.push(addedNotice(added, file.name));
+        notices.push(addedNotice(await uploadFile("/api/documents", file), file.name));
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         notices.push({ level: "error", text: `${file.name}: ${reason}` });
@@ -119,11 +160,17 @@ export const api = {
     addedNotice(await postJson<Added>("/api/documents/arxiv", { query })),
   ],
 
-  retryDocument: (id: string) =>
-    request<Document>(`/api/documents/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+  replaceDocument: (id: string, file: File) =>
+    uploadFile(`/api/documents/${encodeURIComponent(id)}/versions`, file),
+
+  cancelJob: (id: string) =>
+    request<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+
+  retryJob: (id: string) =>
+    request<Job>(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
 
   deleteDocument: (id: string) =>
-    request<void>(`/api/documents/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    request<{ deleted: number }>(`/api/documents/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   deleteDocuments: () => request<{ deleted: number }>("/api/documents", { method: "DELETE" }),
 

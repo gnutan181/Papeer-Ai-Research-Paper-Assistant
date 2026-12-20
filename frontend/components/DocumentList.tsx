@@ -3,15 +3,37 @@
 // The user's documents, with the state of each background job.
 
 import { useState } from "react";
-import { api, type Document, type Status } from "@/lib/api";
+import { api, canRetry, isBusy, type Document, type Job, type Stage } from "@/lib/api";
 import { Notices } from "./Notices";
 
-const LABELS: Record<Status, string> = {
-  QUEUED: "Queued",
-  PROCESSING: "Processing",
-  READY: "Ready",
-  FAILED: "Failed",
+const STAGES: Record<Stage, string> = {
+  DOWNLOADING: "Downloading",
+  PARSING: "Reading",
+  CHUNKING: "Splitting",
+  EMBEDDING: "Embedding",
+  INDEXING: "Checking and saving",
+  FINALIZING: "Finishing",
 };
+
+function label({ status, current_stage, progress }: Job): string {
+  switch (status) {
+    case "PROCESSING": {
+      const name = current_stage ? STAGES[current_stage] : "Starting";
+      return progress ? `${name} ${progress.done}/${progress.total}` : name;
+    }
+    case "COMPLETED":
+      return "Ready";
+    case "RETRYING":
+      return "Trying again soon";
+    case "FAILED":
+    case "DEAD_LETTERED":
+      return "Failed";
+    case "CANCELLED":
+      return "Cancelled";
+    default:
+      return "Queued";
+  }
+}
 
 type Props = { documents: Document[] | null; onChanged: () => void };
 
@@ -41,17 +63,18 @@ export function DocumentList({ documents, onChanged }: Props) {
     <>
       <ul className="doc-list">
         {documents.map((doc) => (
-          <li key={doc.id}>
+          <li key={doc.document_id}>
             <div className="doc-row">
               <span className="doc-title" title={doc.title}>
                 {doc.title}
               </span>
-              <span className={`status status-${doc.status.toLowerCase()}`}>
-                {LABELS[doc.status]}
+              <span className={`status status-${doc.job.status.toLowerCase()}`}>
+                {label(doc.job)}
               </span>
             </div>
-            {doc.status === "FAILED" && doc.error_message && (
-              <p className="caption">{doc.error_message}</p>
+            {doc.job.error_message && <p className="caption">{doc.job.error_message}</p>}
+            {doc.searchable_version !== null && doc.searchable_version !== doc.version && (
+              <p className="caption">Questions still use the previous version.</p>
             )}
             {doc.warnings.map((warning) => (
               <p key={warning} className="caption">
@@ -59,20 +82,45 @@ export function DocumentList({ documents, onChanged }: Props) {
               </p>
             ))}
             <div className="doc-actions">
-              {doc.status === "FAILED" && (
+              {isBusy(doc) && (
                 <button
                   className="button secondary"
                   disabled={busy}
-                  onClick={() => void act(() => api.retryDocument(doc.id))}
+                  onClick={() => void act(() => api.cancelJob(doc.job.job_id))}
+                >
+                  Cancel
+                </button>
+              )}
+              {canRetry(doc) && (
+                <button
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() => void act(() => api.retryJob(doc.job.job_id))}
                 >
                   Retry
                 </button>
+              )}
+              {doc.source_type === "upload" && (
+                <label className="button secondary replace">
+                  Replace
+                  <input
+                    type="file"
+                    accept=".pdf,.txt,.md,.markdown"
+                    disabled={busy}
+                    aria-label={`Replace ${doc.title}`}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = "";
+                      if (file) void act(() => api.replaceDocument(doc.document_id, file));
+                    }}
+                  />
+                </label>
               )}
               <button
                 className="button secondary"
                 disabled={busy}
                 aria-label={`Delete ${doc.title}`}
-                onClick={() => void act(() => api.deleteDocument(doc.id))}
+                onClick={() => void act(() => api.deleteDocument(doc.document_id))}
               >
                 Delete
               </button>

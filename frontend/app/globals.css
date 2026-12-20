@@ -53,8 +53,11 @@ body {
 .doc-actions { display: flex; gap: 0.4rem; margin-top: 0.2rem; }
 .doc-actions .button { width: auto; padding: 0.15rem 0.55rem; font-size: 0.85rem; }
 .status { flex-shrink: 0; font-size: 0.75rem; padding: 0.05rem 0.45rem; border-radius: 999px; background: #e3eefc; color: #1c4e8a; }
-.status-ready { background: #dff5e3; color: #1e6b33; }
-.status-failed { background: #fde4e4; color: #8a1c1c; }
+.replace { position: relative; cursor: pointer; }
+.replace input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
+.status-completed { background: #dff5e3; color: #1e6b33; }
+.status-cancelled, .status-retrying { background: #fdf3d8; color: #7a5a00; }
+.status-failed, .status-dead_lettered { background: #fde4e4; color: #8a1c1c; }
 
 /* File drop zone (replaces the browser's plain "Choose files" control) */
 .dropzone {
