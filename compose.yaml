@@ -1,0 +1,37 @@
+# Local services for development and tests.
+#
+#   docker compose up -d redis       the job queue (REDIS_URL=redis://localhost:6379/0)
+#   docker compose up -d             also PostgreSQL, for the tests or to work
+#                                    without Neon (see .env.example)
+#
+# Both listen on this computer only.
+services:
+  redis:
+    image: redis:8-alpine
+    # Persist the queue, and never drop jobs to free memory.
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    ports: ["127.0.0.1:6379:6379"]
+    volumes: ["jobs_redis:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: papeer
+      POSTGRES_PASSWORD: papeer
+      POSTGRES_DB: papeer
+    ports: ["127.0.0.1:55433:5432"]
+    volumes: ["jobs_postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U papeer"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  jobs_redis:
+  jobs_postgres:

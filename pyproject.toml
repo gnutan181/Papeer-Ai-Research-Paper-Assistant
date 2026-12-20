@@ -27,21 +27,41 @@ dependencies = [
     "requests>=2.32,<3",
     "sentence-transformers>=5.7.0",
     "tavily-python>=0.7.27",
+    "torch>=2.14.0",
     "torchvision>=0.29.0",
     "nemoguardrails>=0.25,<0.26",
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.30,<1",
     "python-multipart>=0.0.20,<1",
+    "sqlalchemy>=2.0.36,<3",
+    "alembic>=1.14,<2",
+    "psycopg[binary]>=3.2,<4",
+    "pyjwt[crypto]>=2.10,<3",
+    "celery[redis]>=5.5,<6",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.5",
     "ruff>=0.11.0",
+    "httpx>=0.28,<1",
 ]
 evaluation = [
     "deepeval>=2.8.0",
+    # evaluate.py uses Gemini as the judge model.
+    "langchain-google-genai>=4.4.0",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+markers = ["integration: needs PostgreSQL and Redis from compose.yaml"]
+
+# The default Linux wheels bundle CUDA (several GB). Servers run on CPU.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
