@@ -1,5 +1,4 @@
-// One chat bubble. Answers are markdown (headings, lists, tables, code),
-// rendered the same way Streamlit's st.markdown shows them.
+// One chat bubble. Answers are markdown (headings, lists, tables, code).
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";

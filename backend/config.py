@@ -65,7 +65,6 @@ class Settings:
     enable_vision: bool = True
     enable_image_embeddings: bool = True
     enable_audio_input: bool = True
-    enable_browser_tts: bool = True
     max_file_size_mb: int = 20
     max_pdf_pages: int = 40
     max_figures_per_document: int = 30
@@ -148,7 +147,6 @@ def load_settings() -> Settings:
             enable_vision=_flag(os.getenv("ENABLE_VISION"), True),
             enable_image_embeddings=_flag(os.getenv("ENABLE_IMAGE_EMBEDDINGS"), True),
             enable_audio_input=_flag(os.getenv("ENABLE_AUDIO_INPUT"), True),
-            enable_browser_tts=_flag(os.getenv("ENABLE_BROWSER_TTS"), True),
             max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", "20")),
             max_pdf_pages=int(os.getenv("MAX_PDF_PAGES", "40")),
             max_figures_per_document=int(os.getenv("MAX_FIGURES_PER_DOCUMENT", "30")),

@@ -2,9 +2,9 @@
 
 Run with:  uvicorn backend.api:app --port 8000
 
-Each browser gets an anonymous session id in an httpOnly cookie, playing the
-role Streamlit's server-side session state played: the id is never readable
-or settable by page JavaScript, and "Delete my documents" rotates it.
+Each browser gets an anonymous session id in an httpOnly cookie: the id is
+never readable or settable by page JavaScript, and "Delete my documents"
+rotates it.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ def _settings_or_503() -> Settings:
 
 
 async def _cleanup_loop() -> None:
-    """Hourly retention cleanup (the Streamlit app ran it once per hour too)."""
+    """Hourly retention cleanup."""
     while True:
         try:
             await asyncio.to_thread(services.cleanup_expired, get_settings())
@@ -162,7 +162,6 @@ def config(response: Response, request: Request) -> dict:
     session_id(request, response)  # issue the session cookie on first load
     return {
         "enable_audio_input": settings.enable_audio_input,
-        "enable_browser_tts": settings.enable_browser_tts,
         "max_file_size_mb": settings.max_file_size_mb,
         "max_audio_size_mb": settings.max_audio_size_mb,
         "max_urls_per_request": settings.max_urls_per_request,

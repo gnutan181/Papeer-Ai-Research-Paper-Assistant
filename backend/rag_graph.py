@@ -824,7 +824,7 @@ def after_query_rewrite_routing(state: RAGState) -> str:
 def build_graph():
     """Build an in-memory graph.
 
-    Browser chat history lives only in Streamlit session state, so no user
+    Chat history lives only in the browser page, so no user
     messages survive a server restart or become visible to another visitor.
     """
     graph = StateGraph(RAGState)

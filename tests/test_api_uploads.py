@@ -99,7 +99,7 @@ def test_too_many_running_uploads_are_refused(client, monkeypatch):
     assert statuses[-1] == 429
 
 
-# ── Load errors match the Streamlit app's wording ─────────────────────────────
+# ── Load errors are explained to the user ─────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -155,3 +155,29 @@ def test_url_load_reports_busy_safety_scan(monkeypatch):
             "Please try again in a minute.",
         )
     ]
+
+
+def test_unknown_arxiv_paper_is_reported(monkeypatch):
+    def no_match(_query):
+        raise ValueError("internal detail")
+
+    monkeypatch.setattr(services, "load_arxiv", no_match)
+    notices = services.load_arxiv_paper("Not A Real Paper Title 123", "session")
+    assert notices == [
+        services.Notice(
+            "error",
+            "Could not load that ArXiv paper. Check the title or ID and try again.",
+        )
+    ]
+
+
+def test_config_exposes_the_configured_upload_limit(monkeypatch):
+    settings = SimpleNamespace(
+        enable_audio_input=True,
+        max_file_size_mb=7,
+        max_audio_size_mb=10,
+        max_urls_per_request=5,
+    )
+    monkeypatch.setattr(api, "_settings_or_503", lambda: settings)
+    # No lifespan: the hourly cleanup must not touch the real store.
+    assert TestClient(api.app).get("/api/config").json()["max_file_size_mb"] == 7

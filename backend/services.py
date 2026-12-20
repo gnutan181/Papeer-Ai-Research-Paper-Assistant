@@ -1,7 +1,7 @@
 """UI-independent application actions, shared by the HTTP API.
 
-Each function mirrors one action of the original Streamlit app (app.py) and
-returns plain data, so any frontend can present the result.
+Each function performs one user action and returns plain data, so any
+frontend can present the result.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ class Notice:
 def _load_error(name: str, exc: Exception) -> str:
     """A user-facing reason for a failed load, without internal details.
 
-    Same wording as app.py: uploads are scanned for prompt injection once, at
+    Uploads are scanned for prompt injection once, at
     load time, so a busy or blocking scan is reported here.
     """
     if isinstance(exc, UploadBlockedError):

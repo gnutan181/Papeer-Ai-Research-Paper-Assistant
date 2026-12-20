@@ -8,7 +8,6 @@ export type ChatMessage = { role: Role; content: string; sideNote?: boolean };
 
 export type AppConfig = {
   enable_audio_input: boolean;
-  enable_browser_tts: boolean;
   max_file_size_mb: number;
   max_audio_size_mb: number;
   max_urls_per_request: number;

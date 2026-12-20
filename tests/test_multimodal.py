@@ -1,7 +1,5 @@
 import pytest
 
-from backend.audio.browser_tts import markdown_to_speech
-from backend.audio.transcription import normalize_chat_input
 from backend.citations.formatter import citation_label, validate_citations
 from backend.config import Settings
 from backend.ingestion.docling_parser import (
@@ -97,7 +95,7 @@ def test_rrf_deduplication_diversity_and_session_filter():
     assert condition.key == "session_id" and condition.match.value == "tenant-a"
 
 
-def test_citation_and_audio_presentation_helpers():
+def test_citation_presentation_helpers():
     item = _element(figure_number="3")
     label = citation_label(item)
     assert label == "paper.pdf, p. 2, Figure 3"
@@ -105,8 +103,3 @@ def test_citation_and_audio_presentation_helpers():
         f"Supported [{label}] but not [made up, p. 4].", [item]
     )
     assert "made up" not in cleaned and citations == [label]
-    assert (
-        markdown_to_speech("**Answer** [paper](https://example.test) [S1]")
-        == "Answer paper"
-    )
-    assert normalize_chat_input("  hello  ") == ("hello", None)

@@ -20,16 +20,6 @@ class Transcript:
     model: str
 
 
-def normalize_chat_input(value: object) -> tuple[str | None, object | None]:
-    """Support Streamlit's str and ChatInputValue return types without internals."""
-    if isinstance(value, str):
-        return value.strip() or None, None
-    return (
-        str(getattr(value, "text", "") or "").strip() or None,
-        getattr(value, "audio", None),
-    )
-
-
 def transcribe_audio(
     data: bytes,
     filename: str,

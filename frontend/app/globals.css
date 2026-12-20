@@ -179,7 +179,7 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 .button.icon { padding: 0.45rem 0.65rem; }
 .button.recording { border-color: var(--accent); background: #ffecec; }
 
-/* Notices (st.success / st.info / st.warning / st.error) */
+/* Notices */
 .notices { display: flex; flex-direction: column; gap: 0.35rem; }
 .notice { margin: 0; padding: 0.55rem 0.75rem; border-radius: var(--radius); font-size: 0.9rem; }
 .notice-success { background: #dff5e3; color: #1e6b33; }
@@ -216,7 +216,7 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 .bubble table { border-collapse: collapse; }
 .bubble th, .bubble td { border: 1px solid var(--border); padding: 0.3rem 0.6rem; }
 
-/* Chat input pinned to the bottom like st.chat_input */
+/* Chat input pinned to the bottom */
 .chat-input {
   position: sticky;
   bottom: 0;

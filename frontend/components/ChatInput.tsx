@@ -1,7 +1,6 @@
 "use client";
 
-// The message box at the bottom of the page. Like Streamlit's chat_input with
-// accept_audio: type a question, or record one. A recording is transcribed on
+// The message box at the bottom of the page: type a question, or record one. A recording is transcribed on
 // the server and shown for review (Send transcript / Cancel recording) before
 // anything is sent.
 

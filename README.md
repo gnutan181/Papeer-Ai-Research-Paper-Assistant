@@ -110,13 +110,8 @@ value `groq`; when no saved `@slug` is configured Papeer safely uses direct
 Groq instead. `PORTKEY_CONFIG` is optional and can select a Portkey
 retry/fallback/cache policy.
 
-```powershell
-Copy-Item .env.example .env
-uv sync --group dev
-uv run streamlit run app.py
-```
-
-Run checks with `uv run pytest -q` and `uv run ruff check backend app.py tests`.
+Run checks with `uv run pytest -q` and `uv run ruff check backend tests`, and
+`npm run typecheck` in `frontend/`.
 
 ## Multimodal and voice demo
 
@@ -150,10 +145,9 @@ flowchart TD
   fused deterministically with reciprocal-rank fusion, deduplicated, and
   globally reranked; multimodal indexing is optional and cannot prevent the
   reliable text document from being indexed.
-- Streamlit's audio chat input uses Groq Whisper Turbo by default and Whisper
+- Voice questions recorded in the browser use Groq Whisper Turbo by default and Whisper
   Large V3 when the accuracy setting is enabled. Recordings are transcribed,
-  shown for edit/confirm, and are not retained. The optional Read Answer
-  control uses the browser's Web Speech API; it never auto-plays.
+  shown for edit/confirm, and are not retained.
 - Figure analysis is on-demand and uses Groq Llama 4 Scout only after visual
   retrieval. Its prompt requires visible-evidence JSON and explicit uncertainty.
   If it is unavailable, the UI must rely on caption/surrounding text instead.
@@ -163,7 +157,6 @@ flowchart TD
 ```powershell
 Copy-Item .env.example .env
 uv sync --group dev
-uv run streamlit run app.py
 ```
 
 Set `GROQ_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and `TAVILY_API_KEY` in
@@ -171,11 +164,9 @@ Set `GROQ_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and `TAVILY_API_KEY` in
 credentials. For Cloudflare R2, set `ASSET_STORE=r2` plus every `R2_*` setting.
 The full variable list and safe defaults are in `.env.example`.
 
-### Next.js frontend (alternative to Streamlit)
-
-`frontend/` is a Next.js 15 version of the same UI. It talks to the FastAPI
-server in `backend/api.py`, which reuses the same graph, ingestion and
-guardrails. Run the two servers in separate terminals:
+The UI is a Next.js 15 app in `frontend/`. It talks to the FastAPI server in
+`backend/api.py`, which runs the graph, ingestion and guardrails. Run the two
+servers in separate terminals:
 
 ```powershell
 # Terminal 1 - Python API (project root)
@@ -193,19 +184,6 @@ talks to one origin and the session cookie stays httpOnly. Set
 `PAPEER_SECURE_COOKIES=true` when serving over HTTPS. Do not run `npm run
 build` while `npm run dev` is running: both write to `frontend/.next`.
 
-The per-answer Read Answer control is not ported yet; everything else
-(uploads, URLs, arXiv, chat, `/btw`, voice input with transcript review,
-Clear chat and Delete my documents) is.
-
-### Streamlit Community Cloud
-
-1. Push this repository (without `.env`) and create an app pointed at `app.py`.
-2. Add the required values above in the app's Secrets UI, plus optional R2
-   settings only if using R2.
-3. Keep optional model flags enabled only when the deployment has enough CPU,
-   memory, and provider quota. Models are loaded lazily; first visual retrieval
-   can be slow on free hosting.
-
 The application enforces 20 MB files, 40 PDF pages, 30 figures, 10 MB audio,
 five URLs, local single-flight ingestion, filename/MIME checks, temporary-file
 cleanup, strict HTTPS public URL checks, and session filters on every new
@@ -216,7 +194,7 @@ private document contents.
 
 `tests/test_multimodal.py` covers canonical schemas and IDs, file validation,
 OCR routing, table serialization, figure filtering, RRF, deduplication,
-diversity, citations, speech cleanup, and tenant filters. Provider integration
+diversity, citations, and tenant filters. Provider integration
 tests are intentionally not run without credentials or downloaded models, so no
 performance, faithfulness, or OCR-accuracy metric is claimed here. Add a small
 fixture corpus before reporting Recall@k, MRR/nDCG, latency, citation-validity,

@@ -1,7 +1,7 @@
 [project]
 name = "papeer-ai-research-paper-assistant"
 version = "0.1.0"
-description = "An anonymous research-paper assistant built with Streamlit and Groq."
+description = "An anonymous research-paper assistant built with Next.js, FastAPI and Groq."
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
@@ -26,12 +26,12 @@ dependencies = [
     "qdrant-client>=1.19.0",
     "requests>=2.32,<3",
     "sentence-transformers>=5.7.0",
-    "streamlit>=1.61.1",
     "tavily-python>=0.7.27",
     "torchvision>=0.29.0",
     "nemoguardrails>=0.25,<0.26",
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.30,<1",
+    "python-multipart>=0.0.20,<1",
 ]
 
 [dependency-groups]

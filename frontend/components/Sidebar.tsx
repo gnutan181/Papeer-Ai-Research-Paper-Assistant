@@ -1,6 +1,6 @@
 "use client";
 
-// The left panel, matching the Streamlit sidebar: transcription toggle,
+// The left panel: transcription toggle,
 // Clear chat, Delete my documents, Upload Files, Web Pages, ArXiv Papers,
 // and the Loaded Documents list.
 

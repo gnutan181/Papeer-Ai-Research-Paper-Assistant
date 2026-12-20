@@ -1,15 +1,11 @@
-"""Regression tests for five reported production problems.
+"""Regression tests for three reported production problems.
 
 1. "Not found" answers: the relevance check read only 300 characters a page.
 2. Safety checks blocked normal questions: every question re-scanned pages.
 3. Too many Groq requests per question.
-4. The app crashed after many reruns: st.chat_input was wrapped every rerun.
-5. Upload and ArXiv errors disappeared after st.rerun().
 """
 
 import os
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault("GROQ_API_KEY", "test")
@@ -30,8 +26,6 @@ from tests.test_guardrails import (  # noqa: F401 - fixture
     fake_groq,
 )
 from tests.test_vector_store import FakeClient, FakeEmbeddings
-
-ROOT = Path(__file__).resolve().parent.parent
 
 # A page whose answer sits well past the first 300 characters.
 INTRO = "We study regularisation-free baselines for image classification. " * 8
@@ -396,73 +390,3 @@ def test_live_question_goes_straight_to_web_search(monkeypatch):
 
     assert [name for name, _ in calls] == ["router", "relevancy", "answer"]
     assert "https://ex.org/a" in result["answer"]
-
-
-# ── 4 and 5. Streamlit app ────────────────────────────────────────────────────
-
-
-@pytest.fixture
-def app_test(monkeypatch):
-    """Run app.py with Streamlit's test harness and every service stubbed."""
-    from streamlit.testing.v1 import AppTest
-
-    from backend import paper_loader
-    from backend.retrieval import multimodal_store
-
-    monkeypatch.setattr(vector_store, "list_papers", lambda _s: [])
-    monkeypatch.setattr(vector_store, "delete_expired_documents", lambda: None)
-    monkeypatch.setattr(
-        multimodal_store,
-        "MultimodalStore",
-        lambda *_a, **_k: SimpleNamespace(delete_expired=lambda *_: None),
-    )
-    monkeypatch.setattr(rag_graph, "build_graph", lambda: SimpleNamespace())
-    monkeypatch.chdir(ROOT)
-    monkeypatch.syspath_prepend(str(ROOT))
-    sys.modules.pop("app", None)
-    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=60), paper_loader
-
-
-def test_reruns_do_not_wrap_chat_input_again(app_test):
-    import streamlit as st
-
-    at, _ = app_test
-    original = st.chat_input
-    at.run()
-    for _ in range(5):
-        at.run()
-    assert not at.exception
-    # The old code replaced st.chat_input with a wrapper of the previous
-    # wrapper on each rerun until the recursion limit crashed the app.
-    assert st.chat_input is original
-
-
-def test_bad_arxiv_title_error_survives_the_rerun(app_test, monkeypatch):
-    at, paper_loader = app_test
-
-    def no_match(_query):
-        raise ValueError("no ArXiv paper matched")
-
-    monkeypatch.setattr(paper_loader, "load_arxiv", no_match)
-    at.run()
-    at.text_input(key="arxiv_input").input("Not A Real Paper Title 123")
-    at.button(key="btn_load_arxiv").click().run()
-
-    assert not at.exception
-    errors = [e.value for e in at.sidebar.error]
-    assert any("Could not load that ArXiv paper" in text for text in errors)
-
-
-def test_saved_upload_messages_are_shown_after_the_rerun(app_test):
-    at, _ = app_test
-    at.session_state["file_load_messages"] = [
-        ("error", "Could not add a.pdf: the safety scan is busy.")
-    ]
-    at.run()
-
-    assert [e.value for e in at.sidebar.error] == [
-        "Could not add a.pdf: the safety scan is busy."
-    ]
-    # Shown once, then cleared, like the URL results.
-    at.run()
-    assert not at.sidebar.error
