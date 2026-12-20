@@ -154,37 +154,24 @@ flowchart TD
 
 ### How a document is processed
 
-Adding a file, URL or ArXiv paper returns at once. The slow part runs in the
-background, so it never blocks the page or a chat:
+Adding a file, URL or ArXiv paper returns at once with a `job_id`. The slow
+part runs in the background, so it never blocks the page or a chat:
 
 ```mermaid
 flowchart LR
   UI[Next.js] -- Supabase token --> API[FastAPI]
-  API -- 1. save file --> R2[(R2 or local disk)]
-  API -- 2. QUEUED row --> DB[(Neon PostgreSQL)]
-  API -- 3. document id --> Q[(Redis)]
+  API -- "document, job and outbox row" --> DB[(Neon PostgreSQL)]
+  D[Dispatcher] --> DB
+  D -- job id --> Q[(Redis)]
   Q --> W[Celery worker]
-  W -- claim, then READY or FAILED --> DB
-  W -- parse, scan, embed --> V[(Qdrant)]
-  B[Celery beat] -- every minute: restart interrupted jobs --> Q
+  W -- "parse, embed, scan, index" --> V[(Qdrant)]
+  W -- "progress and result" --> DB
 ```
 
-Every step is idempotent, so a repeated request or message does no harm:
-
-- **Adding:** a unique index on the user and the SHA-256 of the source returns
-  the existing document instead of a second one.
-- **Starting:** one `UPDATE` moves a document from `QUEUED` to `PROCESSING`.
-  A duplicate message finds nothing to claim.
-- **Writing:** each run has its own `run_id`, checked before every write. A run
-  that lost the document stops.
-- **Retrying:** a retry replaces the document's vectors. Failed attempts are
-  repeated up to four times with a growing delay; files that can never work
-  (damaged, locked, too long) fail at once.
-- **Crashes:** a running job reports a heartbeat. Beat restarts jobs that went
-  silent and sends messages that never reached Redis.
-
-The state machine is in `backend/documents.py`, the jobs in
-`backend/worker.py`, and token checks in `backend/auth.py`.
+PostgreSQL holds the state of every job. Lost or repeated messages, crashed
+workers and provider outages are recovered automatically; what cannot be
+recovered ends in a dead-letter list. [docs/JOBS.md](docs/JOBS.md) explains the
+design and [docs/RUNBOOK.md](docs/RUNBOOK.md) covers deployment and incidents.
 
 ### Run locally
 
@@ -199,7 +186,7 @@ uv run main.py
 
 Fill in `.env` before the last command; `.env.example` explains every value.
 `uv run main.py` starts Redis, updates the database tables, and runs the API,
-worker, scheduler and web UI. Open http://localhost:3000. Ctrl+C stops all but
+worker, dispatcher and web UI. Open http://localhost:3000. Ctrl+C stops all but
 Redis (`docker compose stop redis`). Use `--api-port` and `--web-port` to
 change the ports.
 
@@ -214,18 +201,14 @@ To run the parts separately:
 docker compose up -d redis
 uv run alembic upgrade head
 uv run uvicorn backend.api:app --port 8000
-uv run celery -A backend.worker worker --loglevel=INFO --pool=solo
-uv run celery -A backend.worker beat
+uv run celery -A backend.worker worker -Q cpu,io --pool=solo
+uv run python -m backend.dispatcher
 npm --prefix frontend run dev
 ```
 
-On Linux, replace `--pool=solo` with `--concurrency=1`: that pool can also stop
-a job that runs longer than 30 minutes. Run exactly one `beat`. Do not run
-`npm run build` while `npm run dev` is running: both write to `frontend/.next`.
-
-**Deploying:** host the API, the worker and beat where they can run all the
-time, and use `ASSET_STORE=r2` unless they share a disk. The frontend can go on
-Vercel with Root Directory `frontend` and one variable, `PAPEER_API_URL`.
+On Linux, use `--concurrency=1` instead of `--pool=solo`; only that pool can
+stop a job that runs too long. Do not run `npm run build` while `npm run dev`
+is running: both write to `frontend/.next`.
 
 To keep files in Cloudflare R2, create a private bucket and an API token with
 Object Read & Write on it, then set `ASSET_STORE=r2`, `R2_ENDPOINT_URL`,
@@ -244,10 +227,13 @@ document contents.
 ```powershell
 docker compose up -d --wait
 uv run pytest
+uv run pytest -m chaos
 ```
 
 The database and queue tests use the local containers, never Neon, and are
-skipped when the containers are not running.
+skipped when the containers are not running. `-m chaos` takes about eight
+minutes: it kills real workers and restarts Redis, PostgreSQL and Qdrant in
+containers of its own. No test calls a paid API.
 
 ### Evaluation and limitations
 

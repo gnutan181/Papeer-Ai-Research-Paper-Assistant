@@ -74,6 +74,10 @@ stateDiagram-v2
 The allowed transitions are listed once, in `backend/db.py`, and enforced by a
 database trigger, so no code path can skip them.
 
+Two small steps are not shown: a waiting job past its deadline goes from
+`QUEUED` to `DEAD_LETTERED`, and one released by a stopping worker goes through
+`RETRYING` without using up an attempt.
+
 ### What progress means
 
 `stage` is the step being done. `progress` counts real units inside that step
