@@ -9,6 +9,8 @@ const apiUrl = (process.env.PAPEER_API_URL || "http://127.0.0.1:8000").replace(/
 
 const nextConfig = {
   reactStrictMode: true,
+  // The Docker image runs Next.js's self-contained server (frontend/Dockerfile).
+  output: process.env.NEXT_OUTPUT === "standalone" ? "standalone" : undefined,
   // Pin the project root: a package-lock.json higher up the folder tree
   // otherwise makes Next.js build from the wrong directory.
   outputFileTracingRoot: dirname(fileURLToPath(import.meta.url)),
