@@ -14,8 +14,10 @@ import hashlib
 import hmac
 import logging
 import os
+import threading
 import uuid
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import lru_cache
 from pathlib import PurePosixPath
@@ -88,8 +90,32 @@ def _largest_file() -> int:
     return max(settings.max_file_size_bytes, settings.max_audio_size_bytes)
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Load the local Prompt Guard model now, beside start-up, so the first
+    # question does not wait for it. A question that comes first waits for
+    # the same load instead of starting a second one.
+    try:
+        settings = get_settings()
+    except Exception:  # noqa: BLE001 - routes report missing configuration
+        settings = None
+    if settings is not None:
+        from backend.guardrails import warm_up
+
+        threading.Thread(
+            target=warm_up, args=(settings,), name="prompt-guard-warm-up", daemon=True
+        ).start()
+    yield
+
+
 configure("api")
-app = FastAPI(title="Papeer API", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(
+    title="Papeer API",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=_lifespan,
+)
 app.add_middleware(RequestContext, largest_file=_largest_file)
 add_error_handlers(app)
 
