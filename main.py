@@ -1,6 +1,6 @@
 """Run everything for local development: uv run main.py
 
-Starts the API, the Celery worker, the Celery beat scheduler and the web UI,
+Starts the API, the Celery worker, the dispatcher and the web UI,
 after applying database migrations. Ctrl+C stops them all. If one exits, the
 others are stopped too.
 """
@@ -14,7 +14,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -121,10 +120,6 @@ def prepare() -> bool:
     return True
 
 
-def celery(*arguments: str) -> list[str]:
-    return [sys.executable, "-m", "celery", "-A", "backend.worker", *arguments]
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Papeer locally.")
     parser.add_argument("--api-port", type=int, default=8000)
@@ -159,17 +154,11 @@ def main() -> int:
         # One job at a time: parsing a PDF already uses every CPU core. Celery's
         # default pool does not work on Windows and is unsafe with PyTorch on macOS.
         pool = ["--concurrency=1"] if sys.platform == "linux" else ["--pool=solo"]
-        processes.append(
-            start(celery("worker", "--loglevel=INFO", *pool), ROOT, dict(os.environ))
-        )
-        schedule = str(Path(tempfile.gettempdir()) / "papeer-celerybeat-schedule")
-        processes.append(
-            start(
-                celery("beat", "--loglevel=WARNING", "--pidfile=", f"--schedule={schedule}"),
-                ROOT,
-                dict(os.environ),
-            )
-        )
+        for command in (
+            [sys.executable, "-m", "celery", "-A", "backend.worker", "worker", "-Q", "cpu,io", *pool],
+            [sys.executable, "-m", "backend.dispatcher"],
+        ):
+            processes.append(start(command, ROOT, dict(os.environ)))
         if not wait_for_api(api, args.api_port):
             print("The API did not start. See the error above.")
             return 1
