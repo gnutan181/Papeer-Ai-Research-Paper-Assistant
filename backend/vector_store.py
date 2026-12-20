@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,6 +27,7 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    MatchAny,
     MatchValue,
     PayloadSchemaType,
     PointStruct,
@@ -44,6 +46,9 @@ logger = logging.getLogger(__name__)
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIM = 384
 DOCUMENT_TTL = timedelta(hours=24)
+# Documents of signed-in users are kept until deleted. A real date, rather than
+# no date, keeps them safe from delete_expired() in either collection.
+NEVER_EXPIRES = datetime(9999, 1, 1, tzinfo=UTC)
 UPSERT_BATCH_SIZE = 10
 UPSERT_MAX_ATTEMPTS = 4
 
@@ -106,11 +111,13 @@ def _upsert_batch_with_retry(
                 raise
 
             delay_seconds = 2 ** (attempt - 1)
-            print(
-                "Warning: Qdrant disconnected while uploading "
-                f"batch {batch_number}; reconnecting and retrying in "
-                f"{delay_seconds}s (attempt {attempt + 1}/"
-                f"{UPSERT_MAX_ATTEMPTS})."
+            logger.warning(
+                "Qdrant disconnected while uploading batch %d; retrying in %ds "
+                "(attempt %d/%d).",
+                batch_number,
+                delay_seconds,
+                attempt + 1,
+                UPSERT_MAX_ATTEMPTS,
             )
             _reset_client()
             time.sleep(delay_seconds)
@@ -193,7 +200,21 @@ def _metadata_filter(session_id: str, filters: dict[str, Any] | None = None) -> 
         conditions.append(
             FieldCondition(key="page_number", match=MatchValue(value=page_number))
         )
+    if (document_ids := filters.get("document_ids")) is not None:
+        # Set by the server, never by the model: the documents this user may search.
+        conditions.append(
+            FieldCondition(key="document_id", match=MatchAny(any=document_ids))
+        )
     return Filter(must=conditions)
+
+
+def _document_filter(session_id: str, document_id: str) -> Filter:
+    return Filter(
+        must=[
+            FieldCondition(key="session_id", match=MatchValue(value=session_id)),
+            FieldCondition(key="document_id", match=MatchValue(value=document_id)),
+        ]
+    )
 
 
 def _point_to_document(point: Any) -> Document:
@@ -219,27 +240,82 @@ def add_paper(
     if not docs:
         return False
     _ensure_collection()
-    client = _get_client()
-    collection_name = _collection_name()
-    duplicate_filter = Filter(
-        must=[
-            FieldCondition(key="session_id", match=MatchValue(value=session_id)),
-            FieldCondition(key="document_id", match=MatchValue(value=document_id)),
-        ]
-    )
-    existing, _ = client.scroll(
-        collection_name=collection_name,
-        scroll_filter=duplicate_filter,
+    existing, _ = _get_client().scroll(
+        collection_name=_collection_name(),
+        scroll_filter=_document_filter(session_id, document_id),
         limit=1,
         with_payload=False,
     )
     if existing:
         return False
+    _index_chunks(
+        docs,
+        session_id,
+        document_id,
+        document_title,
+        source_type,
+        expires_at=datetime.now(UTC) + DOCUMENT_TTL,
+    )
+    return True
 
+
+def delete_document(session_id: str, document_id: str) -> None:
+    """Erase one document's chunks; deleting it again changes nothing."""
+    if not _get_client().collection_exists(_collection_name()):
+        return
+    _get_client().delete(
+        collection_name=_collection_name(),
+        points_selector=_document_filter(session_id, document_id),
+        wait=True,
+    )
+
+
+def replace_paper(
+    docs: list[Document],
+    session_id: str,
+    document_id: str,
+    document_title: str,
+    source_type: str,
+    before_write: Callable[[], None],
+) -> int:
+    """Index a document from scratch and return its chunk count.
+
+    Unlike add_paper(), existing chunks are not taken as proof of a finished
+    document: they may come from a worker that crashed halfway. ``before_write``
+    runs before every change and raises when this worker must stop.
+    """
+    _ensure_collection()
+
+    def clear_then_check() -> None:
+        before_write()
+        delete_document(session_id, document_id)
+
+    return _index_chunks(
+        docs,
+        session_id,
+        document_id,
+        document_title,
+        source_type,
+        expires_at=NEVER_EXPIRES,
+        before_first_write=clear_then_check,
+        before_write=before_write,
+    )
+
+
+def _index_chunks(
+    docs: list[Document],
+    session_id: str,
+    document_id: str,
+    document_title: str,
+    source_type: str,
+    expires_at: datetime,
+    before_first_write: Callable[[], None] | None = None,
+    before_write: Callable[[], None] | None = None,
+) -> int:
+    collection_name = _collection_name()
     # Scan each page once here instead of on every question that retrieves it.
     docs = screen_documents_for_indexing(docs, _settings())
 
-    expires_at = datetime.now(UTC) + DOCUMENT_TTL
     vectors = _get_embeddings().embed_documents(
         [_contextual_content(document) for document in docs]
     )
@@ -270,16 +346,20 @@ def add_paper(
             SCANNED_AT_UPLOAD_KEY: is_prescanned(document),
         }
         points.append(PointStruct(id=point_id, vector=vector, payload=payload))
+    if before_first_write:
+        before_first_write()
     for batch_number, start in enumerate(
         range(0, len(points), UPSERT_BATCH_SIZE),
         start=1,
     ):
+        if before_write:
+            before_write()
         _upsert_batch_with_retry(
             collection_name=collection_name,
             points=points[start : start + UPSERT_BATCH_SIZE],
             batch_number=batch_number,
         )
-    return True
+    return len(points)
 
 
 def list_papers(session_id: str) -> list[str]:

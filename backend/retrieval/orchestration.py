@@ -116,7 +116,8 @@ def retrieve_uploaded_evidence(
     unique_queries = list(
         dict.fromkeys(query.strip() for query in queries if query.strip())
     )
-    if not unique_queries:
+    # An empty list of allowed documents means nothing may be searched.
+    if not unique_queries or (filters or {}).get("document_ids") == []:
         return []
 
     rankings: dict[str, list[RetrievalHit]] = {}
