@@ -197,6 +197,15 @@ cleanup, strict HTTPS public URL checks, and session filters on every new
 multimodal vector query. It does not log keys, raw recordings, or complete
 private document contents.
 
+### Cloud version (AWS)
+
+A multi-user version with Cognito sign-in, uploads straight to S3, an SQS
+queue and an ingestion worker lives in `backend/cloud/`. Run the whole stack
+locally with `docker compose up --build` and open http://localhost:3000.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design,
+[docs/RUNBOOK.md](docs/RUNBOOK.md) for AWS setup, deploys and incidents, and
+[docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for every setting.
+
 ### Evaluation and limitations
 
 `tests/test_multimodal.py` covers canonical schemas and IDs, file validation,
