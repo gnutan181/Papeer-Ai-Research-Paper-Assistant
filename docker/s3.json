@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "papeer",
+      "credentials": [{ "accessKey": "papeer-local", "secretKey": "papeer-local-secret" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+# Local stack.
+#   Services only (enough for the integration tests):
+#     docker compose up -d --wait postgres qdrant s3 sqs
+#   Everything, including the API and worker containers:
+#     docker compose up --build
+# The passwords below are for these local containers only.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: papeer
+      POSTGRES_USER: papeer_owner
+      POSTGRES_PASSWORD: papeer-owner-local
+    ports: ["127.0.0.1:55432:5432"]
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U papeer_owner -d papeer"]
+      interval: 3s
+      retries: 20
+
+  qdrant:
+    image: qdrant/qdrant:v1.16.3
+    environment:
+      QDRANT__SERVICE__API_KEY: papeer-local
+    ports: ["127.0.0.1:6333:6333"]
+    volumes: ["qdrant:/qdrant/storage"]
+    healthcheck:
+      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/6333"]
+      interval: 3s
+      retries: 20
+
+  # SeaweedFS stands in for S3: it checks pre-signed URL signatures for real.
+  s3:
+    image: chrislusf/seaweedfs:4.05
+    command: server -dir=/data -s3 -s3.port=9000 -s3.config=/etc/s3.json -master.volumeSizeLimitMB=256
+    ports: ["127.0.0.1:9000:9000"]
+    volumes: ["s3:/data", "./docker/s3.json:/etc/s3.json:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/healthz"]
+      interval: 3s
+      retries: 30
+
+  # ElasticMQ stands in for SQS, including the dead-letter queue.
+  sqs:
+    image: softwaremill/elasticmq-native:1.6.15
+    ports: ["127.0.0.1:9324:9324"]
+    volumes: ["./docker/elasticmq.conf:/opt/elasticmq.conf:ro"]
+
+volumes:
+  postgres:
+  qdrant:
+  s3:
