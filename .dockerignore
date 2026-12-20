@@ -1,0 +1,13 @@
+# Only what the images need goes into the build context.
+*
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!backend/
+!migrations/
+!guardrails/
+!docker/bake_models.py
+**/__pycache__/
+**/*.py[cod]
+**/.env
+**/.env.*
