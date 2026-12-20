@@ -203,7 +203,12 @@ class Runner:
         logger.warning(
             "Attempt failed",
             exc_info=exc,
-            extra={"error_code": error.code, "transient": error.transient},
+            extra={
+                "error_code": error.code,
+                "transient": error.transient,
+                "stage": run.current_stage,
+                "provider": error.provider,
+            },
         )
         if error.provider and error.code in PAUSING_CODES:
             providers.pause(error.provider, error.retry_after)

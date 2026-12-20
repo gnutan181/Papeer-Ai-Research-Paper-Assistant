@@ -1,5 +1,6 @@
 """The HTTP API: authorization, uploads, jobs, limits and health."""
 
+import itertools
 import uuid
 
 import pytest
@@ -271,5 +272,7 @@ def test_metrics(client, system, user, monkeypatch):
     ):
         assert line in text, text
     assert 'stage_duration_seconds_24h{stage="PARSING"' in text
+    names = [line.split("{")[0].split(" ")[0] for line in text.splitlines() if line[0] != "#"]
+    assert len([name for name, _ in itertools.groupby(names)]) == len(set(names))
     monkeypatch.setattr(providers, "usage_today", lambda: 1 / 0)
     assert "papeer_redis_up 0.0" in metrics.render(system.sessions)

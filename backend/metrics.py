@@ -55,16 +55,18 @@ SELECT (SELECT count(*) FROM ingestion_jobs WHERE status = 'DEAD_LETTERED') AS d
 
 class _Page:
     def __init__(self) -> None:
-        self.lines: list[str] = []
-        self._known: set[str] = set()
+        self._metrics: dict[str, list[str]] = {}  # all samples of a name together
 
     def add(self, name: str, help_text: str, value: object, **labels: object) -> None:
         name = f"papeer_{name}"
-        if name not in self._known:
-            self._known.add(name)
-            self.lines += [f"# HELP {name} {help_text}", f"# TYPE {name} gauge"]
+        lines = self._metrics.setdefault(
+            name, [f"# HELP {name} {help_text}", f"# TYPE {name} gauge"]
+        )
         pairs = ",".join(f"{key}={json.dumps(str(label))}" for key, label in labels.items())
-        self.lines.append(f"{name}{f'{{{pairs}}}' if pairs else ''} {float(value or 0)}")
+        lines.append(f"{name}{f'{{{pairs}}}' if pairs else ''} {float(value or 0)}")
+
+    def __str__(self) -> str:
+        return "".join(f"{line}\n" for lines in self._metrics.values() for line in lines)
 
 
 def render(sessions: sessionmaker[Session]) -> str:
@@ -82,7 +84,7 @@ def render(sessions: sessionmaker[Session]) -> str:
     except Exception as exc:  # noqa: BLE001 - the database metrics still matter
         logger.warning("Redis metrics unavailable (%s)", type(exc).__name__)
         page.add("redis_up", "Whether Redis answered", 0)
-    return "\n".join(page.lines) + "\n"
+    return str(page)
 
 
 def _job_metrics(page: _Page, db: Session) -> int:

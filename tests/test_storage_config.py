@@ -1,5 +1,8 @@
 """ASSET_STORE picks R2 or local disk, and refuses an incomplete R2 setup."""
 
+import io
+from pathlib import Path
+
 import pytest
 
 from backend import config
@@ -53,3 +56,18 @@ def test_bad_storage_settings_are_rejected(env, name, value, message):
     env.setenv(name, value)
     with pytest.raises(ConfigurationError, match=message):
         config.load_settings()
+
+
+def test_local_files_are_written_whole_and_under_short_names(tmp_path, monkeypatch):
+    store = LocalAssetStore(str(tmp_path))
+    key = "a/b/content.json"
+    written = []
+    original = Path.write_bytes
+    monkeypatch.setattr(
+        Path, "write_bytes", lambda self, data: written.append(self) or original(self, data)
+    )
+    store.put(b"one", key)
+    assert len(str(written[0])) < len(str(tmp_path)) + 30  # Windows allows 260 in total
+    store.put_file(io.BytesIO(b"two"), key, "text/plain")
+    assert store.get(key) == b"two"
+    assert [path.name for path in tmp_path.rglob("*") if path.is_file()] == ["content.json"]

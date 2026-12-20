@@ -224,7 +224,7 @@ class ServerSettings:
     job_deadline_seconds: int = 24 * 60 * 60  # from the first attempt
     job_time_limit_seconds: int = 45 * 60  # of one attempt
     retry_max_delay_seconds: int = 15 * 60
-    dispatch_idle_seconds: int = 300
+    dispatch_idle_seconds: int = 600
     metrics_token: str = ""  # empty: /api/metrics does not exist
 
 
@@ -237,7 +237,7 @@ _SERVER_LIMITS = {
     "job_deadline_seconds": 24 * 60 * 60,
     "job_time_limit_seconds": 45 * 60,
     "retry_max_delay_seconds": 15 * 60,
-    "dispatch_idle_seconds": 300,
+    "dispatch_idle_seconds": 600,
 }
 
 

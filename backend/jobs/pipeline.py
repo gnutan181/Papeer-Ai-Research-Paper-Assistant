@@ -94,7 +94,11 @@ def _parse_upload(
 ) -> None:
     job = run.job
     name, suffix = job.source_ref, Path(job.source_ref).suffix.lower()
-    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as directory:
+    # On Windows a parser may still hold a damaged file open. The worker removes
+    # such leftovers when it starts.
+    with tempfile.TemporaryDirectory(
+        prefix=TEMP_PREFIX, ignore_cleanup_errors=True
+    ) as directory:
         path = Path(directory) / f"source{suffix}"
         with run.stage(Stage.DOWNLOADING):
             _download(run, store, path)

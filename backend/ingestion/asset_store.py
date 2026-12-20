@@ -50,7 +50,7 @@ class LocalAssetStore:
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Never leave half a file behind for a reader or after a crash.
-        partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+        partial = self._partial()
         try:
             partial.write_bytes(data)
             partial.replace(path)
@@ -58,11 +58,15 @@ class LocalAssetStore:
             partial.unlink(missing_ok=True)
         return key
 
+    def _partial(self) -> Path:
+        # Short and at the top: long names exceed the path limit of Windows.
+        return self.root / f"{uuid.uuid4().hex[:12]}.partial"
+
     def put_file(self, file: BinaryIO, key: str, content_type: str) -> None:
         del content_type
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+        partial = self._partial()
         try:
             with partial.open("wb") as target:
                 shutil.copyfileobj(file, target)
