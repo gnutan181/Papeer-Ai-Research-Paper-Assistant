@@ -21,3 +21,8 @@ build/
 dist/
 wheels/
 *.egg-info/
+
+# Deployment configs and rendered task definitions (deploy/aws/deploy.py)
+deploy/aws/*.env
+!deploy/aws/config.example.env
+deploy/aws/out/

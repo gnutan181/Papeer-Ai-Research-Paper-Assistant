@@ -1,0 +1,122 @@
+{
+  "family": "papeer-${PAPEER_ENV}-worker",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "cpu": "${WORKER_CPU}",
+  "memory": "${WORKER_MEMORY}",
+  "executionRoleArn": "${EXECUTION_ROLE_ARN}",
+  "taskRoleArn": "${WORKER_TASK_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "worker",
+      "image": "${WORKER_IMAGE}",
+      "essential": true,
+      "linuxParameters": {
+        "initProcessEnabled": true
+      },
+      "stopTimeout": 120,
+      "environment": [
+        {
+          "name": "PAPEER_ENV",
+          "value": "${PAPEER_ENV}"
+        },
+        {
+          "name": "AWS_REGION",
+          "value": "${AWS_REGION}"
+        },
+        {
+          "name": "LOG_LEVEL",
+          "value": "INFO"
+        },
+        {
+          "name": "DB_HOST",
+          "value": "${DB_HOST}"
+        },
+        {
+          "name": "DB_NAME",
+          "value": "${DB_NAME}"
+        },
+        {
+          "name": "DB_USER",
+          "value": "papeer_app"
+        },
+        {
+          "name": "DB_IAM_AUTH",
+          "value": "true"
+        },
+        {
+          "name": "DB_SSL_ROOT_CERT",
+          "value": "/etc/ssl/rds/global-bundle.pem"
+        },
+        {
+          "name": "S3_BUCKET",
+          "value": "${S3_BUCKET}"
+        },
+        {
+          "name": "SQS_QUEUE_URL",
+          "value": "${SQS_QUEUE_URL}"
+        },
+        {
+          "name": "AUTH_MODE",
+          "value": "cognito"
+        },
+        {
+          "name": "COGNITO_USER_POOL_ID",
+          "value": "${COGNITO_USER_POOL_ID}"
+        },
+        {
+          "name": "COGNITO_CLIENT_ID",
+          "value": "${COGNITO_CLIENT_ID}"
+        },
+        {
+          "name": "COGNITO_DOMAIN",
+          "value": "${COGNITO_DOMAIN}"
+        },
+        {
+          "name": "QDRANT_URL",
+          "value": "${QDRANT_URL}"
+        },
+        {
+          "name": "WORKER_HEALTH_FILE",
+          "value": "/tmp/worker-alive"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "GROQ_API_KEY",
+          "valueFrom": "${APP_SECRET_ARN}:GROQ_API_KEY::"
+        },
+        {
+          "name": "QDRANT_API_KEY",
+          "valueFrom": "${APP_SECRET_ARN}:QDRANT_API_KEY::"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys,time; p='/tmp/worker-alive'; sys.exit(not os.path.exists(p) or time.time()-os.path.getmtime(p) > 300)"
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 180
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "${LOG_GROUP}",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "worker"
+        }
+      }
+    }
+  ]
+}

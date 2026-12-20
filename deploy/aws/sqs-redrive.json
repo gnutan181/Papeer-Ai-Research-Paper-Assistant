@@ -1,0 +1,7 @@
+{
+  "VisibilityTimeout": "180",
+  "MessageRetentionPeriod": "1209600",
+  "ReceiveMessageWaitTimeSeconds": "20",
+  "SqsManagedSseEnabled": "true",
+  "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:${AWS_REGION}:${AWS_ACCOUNT_ID}:${QUEUE_NAME}-dlq\",\"maxReceiveCount\":\"5\"}"
+}
