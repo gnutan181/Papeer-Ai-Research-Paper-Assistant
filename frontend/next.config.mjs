@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 /** @type {import('next').NextConfig} */
 
 // The browser only ever talks to this Next.js server; /api/* is forwarded to
-// the Python API, so the session cookie stays same-origin.
+// the Python API, so the API needs no CORS setup.
 const apiUrl = (process.env.PAPEER_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 
 const nextConfig = {

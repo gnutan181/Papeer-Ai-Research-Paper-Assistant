@@ -1,148 +1,89 @@
 "use client";
 
-// The main page: sidebar on the left, chat on the right.
-// Normal questions go through the grounded RAG graph (/api/chat).
-// Messages starting with "/btw" go to the quick side channel (/api/btw),
-// which streams its answer and is never added to the grounded history.
+// Decides what to show: the sign-in page, the new-password page, or the app.
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type AppConfig, type ChatMessage } from "@/lib/api";
-import { ChatInput } from "@/components/ChatInput";
-import { Message } from "@/components/Message";
+import { useEffect, useState } from "react";
+import type { SupabaseClient, User } from "@supabase/supabase-js";
+import { NewPassword } from "@/components/NewPassword";
 import { Notices } from "@/components/Notices";
-import { Sidebar } from "@/components/Sidebar";
-
-const CHAT_ERROR = "I could not answer that right now. Please try again.";
-
-type Shown = ChatMessage & { error?: boolean };
+import { SignIn } from "@/components/SignIn";
+import { Workspace } from "@/components/Workspace";
+import { api, setSession, type AppConfig } from "@/lib/api";
+import { getSupabase, takeLinkError } from "@/lib/supabase";
 
 export default function Home() {
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [configError, setConfigError] = useState<string | null>(null);
-  const [titles, setTitles] = useState<string[] | null>([]);
-  const [messages, setMessages] = useState<Shown[]>([]);
-  const [thinking, setThinking] = useState(false);
-  const [streamingIndex, setStreamingIndex] = useState<number | null>(null);
-  const [accuracyStt, setAccuracyStt] = useState(false);
-  const bottom = useRef<HTMLDivElement>(null);
+  const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
+  const [user, setUser] = useState<User | null | undefined>(undefined); // undefined: loading
+  const [newPassword, setNewPassword] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
 
-  const refreshDocuments = useCallback(async () => {
-    try {
-      setTitles((await api.documents()).titles);
-    } catch {
-      setTitles(null);
-    }
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe = () => {};
+    void (async () => {
+      let loaded: AppConfig;
+      try {
+        loaded = await api.config();
+      } catch (error) {
+        if (!cancelled) setFailure(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      if (cancelled) return;
+
+      const linkError = takeLinkError();
+      const openedLink = new URLSearchParams(window.location.search).has("code");
+      const client = getSupabase(loaded.supabase_url, loaded.supabase_publishable_key);
+      setSession({
+        token: async () => (await client.auth.getSession()).data.session?.access_token ?? null,
+        expired: () => {
+          setMessage("Your session has expired. Please sign in again.");
+          void client.auth.signOut({ scope: "local" });
+        },
+      });
+      // Only set state here: calling Supabase inside this callback can deadlock.
+      const { data } = client.auth.onAuthStateChange((event, current) => {
+        if (event === "PASSWORD_RECOVERY") setNewPassword(true);
+        if (event === "SIGNED_OUT") setNewPassword(false);
+        if (current) setMessage(null);
+        else if (event === "INITIAL_SESSION" && linkError) setMessage(linkError);
+        else if (event === "INITIAL_SESSION" && openedLink) {
+          // The link only signs in the browser that asked for it.
+          setMessage("This link has expired or was opened in another browser. Please sign in.");
+        }
+        setUser(current?.user ?? null);
+      });
+      unsubscribe = () => data.subscription.unsubscribe();
+      setConfig(loaded);
+      setSupabase(client);
+    })();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, []);
 
-  useEffect(() => {
-    api.config().then(setConfig, (error: Error) => setConfigError(error.message));
-    void refreshDocuments();
-  }, [refreshDocuments]);
-
-  useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, thinking]);
-
-  async function send(prompt: string) {
-    const isBtw = prompt.trim().toLowerCase().startsWith("/btw");
-    if (isBtw) {
-      const query = prompt.trim().slice(4).trim();
-      const start = messages.length;
-      setMessages((list) => [
-        ...list,
-        { role: "user", content: prompt, sideNote: true },
-        { role: "assistant", content: query ? "" : "Please add a question after `/btw`.", sideNote: true },
-      ]);
-      if (!query) return;
-      const answerIndex = start + 1;
-      const update = (content: string, error = false) =>
-        setMessages((list) =>
-          list.map((item, i) => (i === answerIndex ? { ...item, content, error } : item)),
-        );
-      setThinking(true);
-      setStreamingIndex(answerIndex);
-      try {
-        await api.btw(query, (text) => update(text));
-      } catch {
-        update(CHAT_ERROR, true);
-      } finally {
-        setThinking(false);
-        setStreamingIndex(null);
-      }
-      return;
-    }
-
-    const history = messages;
-    setMessages((list) => [...list, { role: "user", content: prompt }]);
-    setThinking(true);
-    try {
-      const result = await api.chat(prompt, history);
-      setMessages((list) => [
-        ...list,
-        { role: "assistant", content: result.answer || "No response generated.", error: result.error },
-      ]);
-    } catch {
-      setMessages((list) => [...list, { role: "assistant", content: CHAT_ERROR, error: true }]);
-    } finally {
-      setThinking(false);
-    }
-  }
-
-  if (configError) {
+  if (failure) {
     return (
       <main className="main">
-        <Notices items={[{ level: "error", text: configError }]} />
+        <Notices items={[{ level: "error", text: failure }]} />
       </main>
     );
   }
-  if (!config) return <main className="main loading">Loading…</main>;
-
+  if (!config || !supabase || user === undefined) {
+    return <main className="main loading">Loading…</main>;
+  }
+  if (!user) return <SignIn supabase={supabase} config={config} message={message} />;
+  if (newPassword) {
+    return <NewPassword supabase={supabase} onDone={() => setNewPassword(false)} />;
+  }
   return (
-    <div className="layout">
-      <Sidebar
-        config={config}
-        titles={titles}
-        accuracyStt={accuracyStt}
-        onAccuracyChange={setAccuracyStt}
-        onClearChat={() => setMessages([])}
-        onDocumentsChanged={refreshDocuments}
-        onDocumentsDeleted={() => {
-          setMessages([]);
-          void refreshDocuments();
-        }}
-      />
-      <main className="main">
-        <h1>📚 Papeer — Research Paper Assistant</h1>
-        <p>
-          Ask questions about your uploaded papers, verify claims against current literature, or
-          search the web.
-        </p>
-        <p className="caption">
-          Chat history is kept only for this browser session and is not retained after a restart.
-        </p>
-        <hr />
-
-        <div className="messages">
-          {messages.map((message, index) => (
-            <Message
-              key={index}
-              message={message}
-              error={message.error}
-              streaming={index === streamingIndex}
-            />
-          ))}
-          {thinking && streamingIndex === null && <p className="caption thinking">Thinking…</p>}
-          <div ref={bottom} />
-        </div>
-
-        <ChatInput
-          disabled={thinking}
-          audioEnabled={config.enable_audio_input}
-          maxAudioMb={config.max_audio_size_mb}
-          accuracyStt={accuracyStt}
-          onSend={send}
-        />
-      </main>
-    </div>
+    <Workspace
+      key={user.id} // another user never sees this one's chat
+      config={config}
+      email={user.email ?? "Signed in"}
+      onSignOut={() => void supabase.auth.signOut({ scope: "local" })}
+    />
   );
 }

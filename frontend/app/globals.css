@@ -47,7 +47,14 @@ body {
   font: inherit;
   background: #fff;
 }
-.doc-list { margin: 0; padding-left: 1.1rem; }
+.doc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+.doc-row { display: flex; gap: 0.5rem; align-items: baseline; justify-content: space-between; }
+.doc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.doc-actions { display: flex; gap: 0.4rem; margin-top: 0.2rem; }
+.doc-actions .button { width: auto; padding: 0.15rem 0.55rem; font-size: 0.85rem; }
+.status { flex-shrink: 0; font-size: 0.75rem; padding: 0.05rem 0.45rem; border-radius: 999px; background: #e3eefc; color: #1c4e8a; }
+.status-ready { background: #dff5e3; color: #1e6b33; }
+.status-failed { background: #fde4e4; color: #8a1c1c; }
 
 /* File drop zone (replaces the browser's plain "Choose files" control) */
 .dropzone {
@@ -229,6 +236,38 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 .row { display: flex; gap: 0.5rem; }
 .row input { flex: 1; }
 .review .row .button { flex: 1; }
+
+/* Sign-in, sign-up and password pages */
+.account { display: flex; justify-content: flex-end; align-items: center; gap: 0.75rem; }
+.account .button { width: auto; }
+.auth-page { min-height: 100vh; display: grid; place-items: center; padding: 1rem; background: var(--panel); }
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  padding: 2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.auth-card h1 { margin: 0; font-size: 1.6rem; text-align: center; }
+.auth-card h1 + .caption { margin: 0; text-align: center; }
+.auth-card h2 { margin: 0.75rem 0 0.25rem; font-size: 1.15rem; }
+.auth-card form { display: flex; flex-direction: column; gap: 0.9rem; }
+.auth-card label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.9rem; }
+.auth-card input {
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: inherit;
+}
+.auth-card .button { width: 100%; }
+.auth-divider { margin: 0.25rem 0; text-align: center; color: var(--muted); font-size: 0.85rem; }
+.auth-links { display: flex; justify-content: space-between; margin-top: 0.5rem; }
+.auth-links button { padding: 0; border: none; background: none; color: var(--accent); font: inherit; font-size: 0.9rem; cursor: pointer; }
+.auth-links button:hover { text-decoration: underline; }
 
 @media (max-width: 800px) {
   .layout { flex-direction: column; }
