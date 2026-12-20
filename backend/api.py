@@ -303,14 +303,12 @@ def chat(body: ChatIn, sid: str = Depends(session_id)) -> dict:
     return {"answer": answer, "error": answer == services.CHAT_ERROR}
 
 
-@app.post("/api/btw")
-def btw(body: BtwIn, _sid: str = Depends(session_id)) -> StreamingResponse:
-    _settings_or_503()
+def btw_response(query: str) -> StreamingResponse:
     from backend.btw_handler import handle_btw
 
     def stream() -> Iterator[str]:
         try:
-            yield from handle_btw(body.query.strip())
+            yield from handle_btw(query.strip())
         except Exception:
             logger.exception("Side-channel response failed")
             yield f"\n\n{services.CHAT_ERROR}"
@@ -322,13 +320,13 @@ def btw(body: BtwIn, _sid: str = Depends(session_id)) -> StreamingResponse:
     )
 
 
-@app.post("/api/transcribe")
-async def transcribe(
-    audio: UploadFile = File(...),
-    accuracy: bool = Form(False),
-    _sid: str = Depends(session_id),
-) -> dict:
-    settings = _settings_or_503()
+@app.post("/api/btw")
+def btw(body: BtwIn, _sid: str = Depends(session_id)) -> StreamingResponse:
+    _settings_or_503()
+    return btw_response(body.query)
+
+
+async def transcribe_upload(audio: UploadFile, accuracy: bool, settings: Settings) -> dict:
     if not settings.enable_audio_input:
         raise HTTPException(status_code=404, detail="Audio input is disabled.")
     data = await audio.read(settings.max_audio_size_bytes + 1)
@@ -344,6 +342,15 @@ async def transcribe(
     except (TranscriptionError, ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return {"text": transcript.text}
+
+
+@app.post("/api/transcribe")
+async def transcribe(
+    audio: UploadFile = File(...),
+    accuracy: bool = Form(False),
+    _sid: str = Depends(session_id),
+) -> dict:
+    return await transcribe_upload(audio, accuracy, _settings_or_503())
 
 
 @app.get("/api/health")
