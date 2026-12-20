@@ -21,6 +21,17 @@ class Transcript:
     model: str
 
 
+# Groq bills at least this many seconds per request.
+MIN_BILLED_SECONDS = 10
+
+
+def _billed_seconds(response: object) -> dict[str, int]:
+    duration = getattr(response, "duration", None)
+    if not isinstance(duration, int | float):
+        return {}
+    return {"input": max(round(duration), MIN_BILLED_SECONDS)}
+
+
 def transcribe_audio(
     data: bytes,
     filename: str,
@@ -52,11 +63,12 @@ def transcribe_audio(
                 response = client.audio.transcriptions.create(
                     file=(filename, io.BytesIO(data)),
                     model=model,
-                    response_format="json",
+                    # Also gives the length of the recording, which Groq bills.
+                    response_format="verbose_json",
                     temperature=0.0,
                 )
                 text = str(getattr(response, "text", "")).strip()
-                step.update(output=text)
+                step.update(output=text, usage_details=_billed_seconds(response))
             if not text:
                 raise TranscriptionError("No speech was detected in that recording.")
             return Transcript(text=text, model=model)

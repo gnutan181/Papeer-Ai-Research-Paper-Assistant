@@ -113,7 +113,10 @@ the keys nothing is sent. `PAPEER_ENV` becomes the Langfuse environment.
 | `transcribe-question` | The transcript; the recording itself is not sent |
 
 Traces carry the Supabase user id, the chat as the session, and the request's
-`correlation_id`, which also finds its log lines. Unlike the logs, **traces hold
+`correlation_id`, which also finds its log lines. Generations of the main model
+show the time to the first token; the guard models do not stream. For costs,
+give Langfuse Groq's prices once with `uv run python scripts/langfuse_prices.py`
+(update the prices in that file when Groq changes them). Unlike the logs, **traces hold
 the question, the retrieved passages and the answer**. Email addresses and access
 keys are removed before anything is sent. Upload scans and `evaluate.py` are not
 traced. The code is in `backend/tracing.py`.

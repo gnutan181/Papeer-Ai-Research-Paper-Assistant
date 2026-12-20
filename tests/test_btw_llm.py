@@ -42,3 +42,4 @@ def test_direct_groq_has_a_request_timeout():
     model = llm_module.make_llm(_settings())
     assert type(model).__name__ == "ChatGroq"
     assert model.request_timeout == 45
+    assert model.streaming  # traces show the time to the first token

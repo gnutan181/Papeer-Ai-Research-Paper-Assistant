@@ -16,4 +16,7 @@ def make_llm(settings: Settings | None = None) -> BaseChatModel:
         api_key=settings.groq_api_key,
         timeout=45,
         max_retries=2,
+        # Streamed even when the caller waits for the whole reply, so that traces
+        # show the time to the first token. Groq still reports the token counts.
+        streaming=True,
     )
