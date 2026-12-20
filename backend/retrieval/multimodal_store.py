@@ -15,6 +15,7 @@ from qdrant_client.models import (
     Filter,
     FilterSelector,
     IsEmptyCondition,
+    MatchAny,
     MatchValue,
     PayloadField,
     PayloadSchemaType,
@@ -111,6 +112,7 @@ class MultimodalStore:
         asset_store: Any | None = None,
         document_title: str | None = None,
         source_type: str | None = None,
+        expires_at: datetime | None = None,
     ) -> None:
         textable = [element for element in elements if element.searchable_text()]
         texts = (
@@ -137,7 +139,7 @@ class MultimodalStore:
             len(next(iter(visual_map.values()))) if visual_map else None,
         )
         # Same 24-hour retention as the text collection (vector_store.DOCUMENT_TTL).
-        expires_at = (datetime.now(UTC) + DOCUMENT_TTL).isoformat()
+        expiry = (expires_at or datetime.now(UTC) + DOCUMENT_TTL).isoformat()
         points = []
         for element in elements:
             vectors = {}
@@ -154,7 +156,7 @@ class MultimodalStore:
                             **element.payload(),
                             "document_title": document_title or element.source_filename,
                             "source_type": source_type or element.extraction_method,
-                            "expires_at": expires_at,
+                            "expires_at": expiry,
                         },
                     )
                 )
@@ -172,6 +174,10 @@ class MultimodalStore:
                 conditions.append(
                     FieldCondition(key=field, match=MatchValue(value=value))
                 )
+        if (document_ids := (filters or {}).get("document_ids")) is not None:
+            conditions.append(
+                FieldCondition(key="document_id", match=MatchAny(any=document_ids))
+            )
         return Filter(must=conditions)
 
     def _query(
@@ -351,6 +357,13 @@ class MultimodalStore:
     def delete_session(self, session_id: str, asset_store: Any | None = None) -> None:
         """Erase this browser session's vectors and its figure images."""
         self._delete_points_and_assets(session_filter(session_id), asset_store)
+
+    def delete_document(
+        self, session_id: str, document_id: str, asset_store: Any | None = None
+    ) -> None:
+        """Erase one document's vectors and figure images; safe to repeat."""
+        selection = self._metadata_filter(session_id, {"document_ids": [document_id]})
+        self._delete_points_and_assets(selection, asset_store)
 
     def delete_expired(self, asset_store: Any | None = None) -> int:
         """Delete points past their 24-hour retention, plus their figure images.

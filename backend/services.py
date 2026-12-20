@@ -199,7 +199,11 @@ def load_arxiv_paper(query: str, session_id: str) -> list[Notice]:
 
 
 def answer_question(
-    graph, question: str, history: list[dict[str, str]], session_id: str
+    graph,
+    question: str,
+    history: list[dict[str, str]],
+    session_id: str,
+    document_scope: dict[str, str] | None = None,
 ) -> str:
     """Run the grounded LangGraph workflow; history ends before this question."""
     messages: list[HumanMessage | AIMessage] = [
@@ -227,6 +231,7 @@ def answer_question(
                 "search_filters": {},
                 "search_queries": [],
                 "web_fallback_attempted": False,
+                "document_scope": document_scope,
             }
         )
         return result.get("answer") or "No response generated."

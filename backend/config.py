@@ -132,13 +132,24 @@ def load_settings() -> Settings:
             "tavily_api_key": "TAVILY_API_KEY",
         }.items()
     }
-    missing = [name.upper() for name, value in values.items() if not value]
+    required = set(values)
+    if os.getenv("PAPEER_ROLE", "").strip() == "worker":
+        # The ingestion worker never searches the web, so it gets no Tavily key.
+        required.discard("tavily_api_key")
+    missing = [name.upper() for name in values if name in required and not values[name]]
     if missing:
         raise ConfigurationError(
             "Missing required configuration: " + ", ".join(missing)
         )
     parsed = urlparse(values["qdrant_url"])
-    if parsed.scheme != "https" or not parsed.netloc:
+    # Plain HTTP only reaches the Compose containers, and only when PAPEER_ENV
+    # says this is a local stack.
+    local_stack = os.getenv("PAPEER_ENV", "").strip() == "local" and parsed.hostname in {
+        "qdrant",
+        "localhost",
+        "127.0.0.1",
+    }
+    if not parsed.netloc or (parsed.scheme != "https" and not local_stack):
         raise ConfigurationError("QDRANT_URL must be a valid HTTPS URL.")
     try:
         settings = Settings(

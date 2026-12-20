@@ -58,6 +58,9 @@ class RAGState(MessagesState):
     retry_local_retrieval: bool
     web_fallback_attempted: bool
     guardrail_message: str | None
+    # Cloud mode: {document id: title} this user may search, from PostgreSQL.
+    # None in local mode, where the session id alone scopes every search.
+    document_scope: dict[str, str] | None
 
 
 # ── Guardrails ────────────────────────────────────────────────────────────────
@@ -147,7 +150,11 @@ def _loaded_paper_titles(session_id: str | None) -> str:
 
 def router_node(state: RAGState) -> dict:
     query = state["messages"][-1].content
-    papers = _loaded_paper_titles(state.get("session_id"))
+    scope = state.get("document_scope")
+    if scope is None:
+        papers = _loaded_paper_titles(state.get("session_id"))
+    else:
+        papers = "; ".join(list(scope.values())[:20]) or "(none)"
     decision: RouterDecision = router_chain.invoke({"query": query, "papers": papers})
     update: dict = {"route": decision.route}
     if decision.route == "retrieve" and decision.search_queries:
@@ -236,11 +243,15 @@ def retrieve_from_vectorstore(
     search_queries: Annotated[list[str], InjectedState("search_queries")],
     search_filters: Annotated[dict, InjectedState("search_filters")],
     tool_call_id: Annotated[str, InjectedToolCallId],
+    state: Annotated[dict | None, InjectedState] = None,
 ) -> list:
     """Search the uploaded research paper vector store for relevant passages."""
     # The LLM selects retrieval depth; query expansion and metadata constraints
     # are produced by dedicated, auditable graph nodes rather than tool prose.
     queries = _unique_queries(search_queries or [query])
+    document_scope = (state or {}).get("document_scope")
+    if document_scope is not None:
+        search_filters = {**(search_filters or {}), "document_ids": list(document_scope)}
     docs = retrieve_uploaded_evidence(
         queries,
         session_id=session_id,
