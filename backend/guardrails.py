@@ -27,6 +27,7 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 
+from backend import providers
 from backend.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -255,12 +256,22 @@ def _local_prompt_guard(model_name: str) -> LocalPromptGuard:
     return LocalPromptGuard(model_name)
 
 
+def _record_usage(model: str, response: object) -> None:
+    usage = getattr(response, "usage", None)
+    tokens = [getattr(usage, name, 0) for name in ("prompt_tokens", "completion_tokens")]
+    sent, received = (value if isinstance(value, int) else 0 for value in tokens)
+    providers.record_usage("groq", model, calls=1, input_tokens=sent, output_tokens=received)
+
+
 class GroqGuardClassifier:
     """Calls Llama Prompt Guard 2 and the safety model on Groq."""
 
     def __init__(self, settings: Settings, client: object | None = None) -> None:
         self.settings = settings
         self._client = client
+        # NeMo reports only that a check failed. The worker needs the cause to
+        # decide whether, and when, to try again.
+        self.last_error: Exception | None = None
 
     @property
     def client(self):
@@ -281,7 +292,12 @@ class GroqGuardClassifier:
             if model == self.settings.prompt_guard_model
             else self.settings.safety_guard_rpm
         )
-        _rate_limiter(model, per_minute).wait()
+        # Groq counts per API key, so the API and the workers share one budget.
+        delay = providers.reserve_call(f"groq:{model}", per_minute)
+        if delay is None:
+            _rate_limiter(model, per_minute).wait()
+        elif delay:
+            time.sleep(delay)
 
     def _complete(self, **kwargs) -> str:
         last_error: Exception | None = None
@@ -289,11 +305,14 @@ class GroqGuardClassifier:
             self._limit(kwargs["model"])
             try:
                 response = self.client.chat.completions.create(**kwargs)
+                _record_usage(kwargs["model"], response)
                 return str(response.choices[0].message.content or "").strip()
             except Exception as exc:
                 if _is_context_length_error(exc):
                     raise ContextLengthExceeded("Guardrail window too long.") from exc
-                last_error = exc
+                last_error = self.last_error = exc
+                if getattr(exc, "status_code", None) == 429:
+                    providers.record_usage("groq", kwargs["model"], rate_limited=1)
                 if attempt == 0 and _is_transient(exc):
                     delay = _retry_delay(exc)
                     logger.info("Guardrail model busy; retrying in %.1fs.", delay)
