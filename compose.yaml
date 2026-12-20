@@ -1,9 +1,43 @@
 # Local stack.
 #   Services only (enough for the integration tests):
 #     docker compose up -d --wait postgres qdrant s3 sqs
-#   Everything, including the API and worker containers:
+#   Everything, including the API, worker and web containers:
 #     docker compose up --build
+#   then open http://localhost:3000 (sign-in is AUTH_MODE=dev: pick any name).
+# GROQ_API_KEY and TAVILY_API_KEY come from .env (see .env.example); every
+# other setting the containers need is set below and wins over .env.
 # The passwords below are for these local containers only.
+
+x-cloud-env: &cloud-env
+  PAPEER_ENV: local
+  AUTH_MODE: dev
+  AWS_REGION: us-east-1
+  # Only for the emulators. In AWS the ECS task role provides credentials.
+  AWS_ACCESS_KEY_ID: papeer-local
+  AWS_SECRET_ACCESS_KEY: papeer-local-secret
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: papeer
+  DB_USER: papeer_app
+  DB_PASSWORD: papeer-app-local
+  DB_IAM_AUTH: "false"
+  DB_SSL_ROOT_CERT: ""
+  S3_BUCKET: papeer-documents
+  S3_ENDPOINT_URL: http://s3:9000
+  # Pre-signed upload URLs must name a host the browser can reach.
+  S3_PUBLIC_ENDPOINT_URL: http://localhost:9000
+  SQS_QUEUE_URL: http://sqs:9324/000000000000/papeer-ingestion
+  SQS_ENDPOINT_URL: http://sqs:9324
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_API_KEY: papeer-local
+  CORS_ALLOWED_ORIGINS: ""
+
+x-python-app: &python-app
+  env_file:
+    - path: .env
+      required: false
+  environment: *cloud-env
+  volumes: ["models:/opt/models"]  # keeps downloaded models between restarts
 
 services:
   postgres:
@@ -47,7 +81,61 @@ services:
     ports: ["127.0.0.1:9324:9324"]
     volumes: ["./docker/elasticmq.conf:/opt/elasticmq.conf:ro"]
 
+  # One-off: create the bucket, apply migrations and set up the app role.
+  migrate:
+    <<: *python-app
+    build: { context: ., target: api }
+    image: papeer-api:local
+    environment:
+      <<: *cloud-env
+      DB_USER: papeer_owner
+      DB_PASSWORD: papeer-owner-local
+      APP_DB_USER: papeer_app
+      APP_DB_PASSWORD: papeer-app-local
+    command:
+      - sh
+      - -c
+      - >-
+        python -c "import boto3, os;
+        s3 = boto3.client('s3', endpoint_url=os.environ['S3_ENDPOINT_URL']);
+        names = [b['Name'] for b in s3.list_buckets().get('Buckets', [])];
+        os.environ['S3_BUCKET'] in names or s3.create_bucket(Bucket=os.environ['S3_BUCKET'])"
+        && python -m backend.cloud.migrate
+    depends_on:
+      postgres: { condition: service_healthy }
+      s3: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    <<: *python-app
+    build: { context: ., target: api }
+    image: papeer-api:local
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      qdrant: { condition: service_healthy }
+      sqs: { condition: service_started }
+
+  worker:
+    <<: *python-app
+    build: { context: ., target: worker }
+    image: papeer-worker:local
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      qdrant: { condition: service_healthy }
+      sqs: { condition: service_started }
+
+  web:
+    build:
+      context: ./frontend
+      args: { PAPEER_API_URL: "http://api:8000" }
+    image: papeer-web:local
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      api: { condition: service_started }
+
 volumes:
   postgres:
   qdrant:
   s3:
+  models:
