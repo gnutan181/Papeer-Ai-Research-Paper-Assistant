@@ -1,0 +1,11 @@
+# Only what the image needs. .env must never get in.
+*
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!backend/
+!migrations/
+!guardrails/
+**/__pycache__/
+**/*.py[cod]
+**/.env*
