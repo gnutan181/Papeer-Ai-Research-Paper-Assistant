@@ -28,6 +28,7 @@ from qdrant_client import QdrantClient
 from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
+from backend import providers
 from backend.config import load_server_settings, normalize_database_url
 from backend.db import SourceType, Status, make_engine
 from backend.ingestion.asset_store import LocalAssetStore
@@ -89,7 +90,9 @@ class World:
         source = NewSource(
             SourceType.UPLOAD, "paper.txt", hashlib.sha256(data).hexdigest(), "paper", key
         )
-        return self.store.submit(user, source, "chaos")[0].job
+        job = self.store.submit(user, source, "chaos")[0].job
+        providers.wake_dispatcher()  # as the API does
+        return job
 
     def completed(self, job, seconds: float = 120):
         def check():
@@ -174,12 +177,14 @@ def world(services, tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     command.upgrade(Config(str(ROOT / "alembic.ini")), "head")
     _docker("exec", services["redis"][0], "redis-cli", "FLUSHALL")
+    providers.get_redis.cache_clear()
     made = World(tmp_path, {name: c for name, (c, _) in services.items()}, env)
     yield made
     for process in made.processes:
         process.kill()
         process.wait()
     made.sessions.kw["bind"].dispose()
+    providers.get_redis.cache_clear()
     for log in sorted(tmp_path.glob("*.log")):
         print(f"── {log.name}\n{log.read_text(errors='replace')[-3000:]}")
 
