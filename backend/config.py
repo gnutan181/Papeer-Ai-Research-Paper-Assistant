@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 from urllib.parse import urlparse
 
@@ -196,3 +198,82 @@ def load_settings() -> Settings:
         raise ConfigurationError("Invalid Papeer configuration value.") from exc
     _check_storage(settings)
     return settings
+
+
+# ── Server: database, job queue and sign-in ───────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ServerSettings:
+    """What the API and worker need besides the RAG settings above."""
+
+    database_url: str
+    redis_url: str
+    supabase_url: str
+    # Public by design: the browser sends it to Supabase. Never the secret key.
+    supabase_publishable_key: str
+    # Only for older Supabase projects that still sign tokens with HS256.
+    supabase_jwt_secret: str = ""
+    max_documents_per_user: int = 50
+    max_active_jobs_per_user: int = 10
+
+
+def normalize_database_url(url: str) -> str:
+    """Neon shows postgresql:// URLs; SQLAlchemy also needs the driver name."""
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url.removeprefix(prefix)
+    return url
+
+
+def _is_secret_supabase_key(key: str) -> bool:
+    if key.startswith("sb_secret_"):
+        return True
+    # Older keys are JWTs that name their role: "anon" or "service_role".
+    try:
+        payload = key.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return claims.get("role") == "service_role"
+    except (IndexError, ValueError, AttributeError):
+        return False
+
+
+def load_server_settings() -> ServerSettings:
+    load_dotenv()
+    required = {
+        name: os.getenv(name, "").strip()
+        for name in (
+            "DATABASE_URL",
+            "REDIS_URL",
+            "SUPABASE_URL",
+            "SUPABASE_PUBLISHABLE_KEY",
+        )
+    }
+    if missing := [name for name, value in required.items() if not value]:
+        raise ConfigurationError("Missing required configuration: " + ", ".join(missing))
+    database_url = normalize_database_url(required["DATABASE_URL"])
+    if not database_url.startswith("postgresql+psycopg://"):
+        raise ConfigurationError("DATABASE_URL must start with postgresql://")
+    if urlparse(required["REDIS_URL"]).scheme not in {"redis", "rediss"}:
+        raise ConfigurationError("REDIS_URL must start with redis:// or rediss://")
+    supabase = urlparse(required["SUPABASE_URL"])
+    local = supabase.hostname in {"localhost", "127.0.0.1"}
+    if not supabase.netloc or (supabase.scheme != "https" and not local):
+        raise ConfigurationError("SUPABASE_URL must look like https://<project>.supabase.co")
+    if _is_secret_supabase_key(required["SUPABASE_PUBLISHABLE_KEY"]):
+        # It is sent to every browser, so a secret key here would be a leak.
+        raise ConfigurationError(
+            "SUPABASE_PUBLISHABLE_KEY holds a secret key. Use the publishable (anon) key."
+        )
+    try:
+        return ServerSettings(
+            database_url=database_url,
+            redis_url=required["REDIS_URL"],
+            supabase_url=f"{supabase.scheme}://{supabase.netloc}",
+            supabase_publishable_key=required["SUPABASE_PUBLISHABLE_KEY"],
+            supabase_jwt_secret=os.getenv("SUPABASE_JWT_SECRET", "").strip(),
+            max_documents_per_user=int(os.getenv("MAX_DOCUMENTS_PER_USER") or 50),
+            max_active_jobs_per_user=int(os.getenv("MAX_ACTIVE_JOBS_PER_USER") or 10),
+        )
+    except ValueError as exc:
+        raise ConfigurationError("Invalid Papeer configuration value.") from exc
