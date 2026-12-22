@@ -98,19 +98,24 @@ def _largest_file() -> int:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    # Load the local Prompt Guard model now, beside start-up, so the first
-    # question does not wait for it. A question that comes first waits for
-    # the same load instead of starting a second one.
+    # Load the models every question uses (Prompt Guard, embeddings, reranker)
+    # once, beside start-up, so no question waits for them. A question that
+    # comes first waits for the same load instead of starting a second one.
     try:
         settings = get_settings()
     except Exception:  # noqa: BLE001 - routes report missing configuration
         settings = None
     if settings is not None:
         from backend.guardrails import warm_up
+        from backend.retrieval.warm_up import warm_up_models
 
-        threading.Thread(
-            target=warm_up, args=(settings,), name="prompt-guard-warm-up", daemon=True
-        ).start()
+        for name, target in (
+            ("prompt-guard-warm-up", warm_up),
+            ("retrieval-models-warm-up", warm_up_models),
+        ):
+            threading.Thread(
+                target=target, args=(settings,), name=name, daemon=True
+            ).start()
     yield
 
 

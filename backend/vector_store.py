@@ -19,7 +19,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from langchain_core.documents import Document
-from langchain_huggingface import HuggingFaceEmbeddings
 from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import ResponseHandlingException
 from qdrant_client.models import (
@@ -35,6 +34,7 @@ from qdrant_client.models import (
 )
 
 from backend.config import Settings, load_settings
+from backend.embeddings.text_embeddings import TEXT_MODEL, embed_texts
 from backend.guardrails import (
     SCANNED_AT_UPLOAD_KEY,
     is_prescanned,
@@ -43,7 +43,8 @@ from backend.guardrails import (
 
 logger = logging.getLogger(__name__)
 
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+EMBEDDING_MODEL = TEXT_MODEL
+RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 EMBEDDING_DIM = 384
 DOCUMENT_TTL = timedelta(hours=24)
 # Documents of signed-in users are kept until deleted. A real date, rather than
@@ -53,7 +54,7 @@ UPSERT_BATCH_SIZE = 10
 UPSERT_MAX_ATTEMPTS = 4
 
 _collection_lock = threading.Lock()
-_embeddings: HuggingFaceEmbeddings | None = None
+_embeddings: Any | None = None
 _client: QdrantClient | None = None
 
 
@@ -126,13 +127,25 @@ def _upsert_batch_with_retry(
             time.sleep(delay_seconds)
 
 
-def _get_embeddings() -> HuggingFaceEmbeddings:
+class _SharedEmbeddings:
+    """The text model that figures and tables also use: one copy in memory,
+    loaded once per process (``warm_up_models`` loads it at start-up).
+
+    Line breaks become spaces, as LangChain's HuggingFaceEmbeddings did when it
+    created the stored vectors, so new queries match them.
+    """
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return embed_texts([text.replace("\n", " ") for text in texts])
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed_documents([text])[0]
+
+
+def _get_embeddings() -> Any:
     global _embeddings
     if _embeddings is None:
-        _embeddings = HuggingFaceEmbeddings(
-            model_name=EMBEDDING_MODEL,
-            encode_kwargs={"normalize_embeddings": True},
-        )
+        _embeddings = _SharedEmbeddings()
     return _embeddings
 
 
@@ -548,20 +561,26 @@ _reranker: Any | None = None
 _reranker_lock = threading.Lock()
 
 
+def get_reranker() -> Any:
+    """The cross-encoder, loaded once per process; a second caller waits for
+    the first load instead of starting another."""
+    global _reranker
+    with _reranker_lock:
+        if _reranker is None:
+            from sentence_transformers import CrossEncoder
+
+            _reranker = CrossEncoder(RERANKER_MODEL)
+    return _reranker
+
+
 def _cross_encoder_rerank(
     query: str, docs: list[Document], limit: int
 ) -> list[Document]:
     """Rerank candidates, degrading safely when model download is unavailable."""
-    global _reranker
     if not docs:
         return []
     try:
-        with _reranker_lock:
-            if _reranker is None:
-                from sentence_transformers import CrossEncoder
-
-                _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-        scores = _reranker.predict([(query, _contextual_content(doc)) for doc in docs])
+        scores = get_reranker().predict([(query, _contextual_content(doc)) for doc in docs])
         return [
             doc
             for _, doc in sorted(
