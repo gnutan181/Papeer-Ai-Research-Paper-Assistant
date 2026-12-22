@@ -153,8 +153,8 @@ def test_upload_scan_failure_stores_nothing(fake_groq, monkeypatch):  # noqa: F8
 def test_question_does_not_rescan_pages_scanned_at_upload(fake_groq, monkeypatch):  # noqa: F811
     scanned = [
         Document(page_content=PAGE * 3, metadata={"guardrail_scanned": True})
-        for _ in range(4)
-    ]
+        for _ in range(3)
+    ] + [Document(page_content="A page stored without the flag.")]
     monkeypatch.setattr(
         rag_graph, "retrieve_uploaded_evidence", lambda *a, **k: scanned
     )

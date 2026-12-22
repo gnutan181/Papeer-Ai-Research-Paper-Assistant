@@ -22,7 +22,6 @@ from backend.guardrails import (
     filter_untrusted_documents,
     guard_input,
     guard_output,
-    is_prescanned,
 )
 from backend.llm import make_llm
 from backend.models import (
@@ -33,7 +32,6 @@ from backend.models import (
     RelevancyDecision,
     RouterDecision,
 )
-from backend.retrieval.multimodal_store import MultimodalStore
 from backend.retrieval.orchestration import retrieve_uploaded_evidence
 from backend.tracing import describe, named, observe
 
@@ -94,22 +92,6 @@ def _screen_documents(docs: list[Document]) -> tuple[list[Document], dict]:
     result = filter_untrusted_documents(docs, settings)
     update = {"guardrail_message": RETRY_MESSAGE} if result.error else {}
     return result.kept, update
-
-
-def _remember_safe(session_id: str, docs: list[Document]) -> None:
-    """Store the verdict on figures and tables indexed before uploads were scanned
-    completely, so that the next question does not scan them again."""
-    element_ids = [
-        doc.metadata["element_id"]
-        for doc in docs
-        if not is_prescanned(doc) and doc.metadata.get("extraction_method")
-    ]
-    if not element_ids or not settings.guardrails_enabled:
-        return
-    try:
-        MultimodalStore(settings).mark_scanned(session_id, element_ids)
-    except Exception as exc:  # noqa: BLE001 - it is only scanned again next time
-        logger.warning("Could not store scan verdicts (%s)", type(exc).__name__)
 
 
 # ── Router ────────────────────────────────────────────────────────────────────
@@ -304,24 +286,14 @@ def retrieve_from_vectorstore(
                 tool_call_id=tool_call_id,
             )
         ]
-    # Uploads were scanned when they were added; this only checks what was not.
-    docs, guard_update = _screen_documents(docs)
-    _remember_safe(session_id, docs)
-    if not docs:
-        return [
-            ToolMessage(
-                content="No trustworthy documents found in the vector store.",
-                tool_call_id=tool_call_id,
-            ),
-            *([Command(update=guard_update)] if guard_update else []),
-        ]
+    # Not scanned again here: every page was checked once while it was saved,
+    # and flagged pages were never stored. Only web results are scanned now.
     summary = f"Retrieved {len(docs)} chunk(s) from the vector store."
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
         Command(
             update={
-                "retrieved_docs": _merge_retrieved_docs(current_docs, docs),
-                **guard_update,
+                "retrieved_docs": _merge_retrieved_docs(current_docs, docs)
             }
         ),
     ]

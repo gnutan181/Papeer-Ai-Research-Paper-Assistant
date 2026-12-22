@@ -144,17 +144,3 @@ def test_elements_are_scanned_once_and_marked(scan):
     before = len(scanned)
     start(chunks, elements)  # a retry uses the saved verdicts
     assert len(scanned) == before
-
-
-def test_an_older_figure_is_scanned_only_the_first_time(monkeypatch):
-    marked = []
-    store = SimpleNamespace(mark_scanned=lambda session, ids: marked.append((session, ids)))
-    monkeypatch.setattr(rag_graph, "MultimodalStore", lambda _s: store)
-    monkeypatch.setattr(rag_graph, "settings", SimpleNamespace(guardrails_enabled=True))
-    old = {"element_id": "old", "extraction_method": "docling"}
-    rag_graph._remember_safe("s", [
-        Document(page_content="a", metadata=old),
-        Document(page_content="b", metadata={**old, "element_id": "new", "guardrail_scanned": True}),
-        Document(page_content="c", metadata={"element_id": "legacy:page"}),
-    ])
-    assert marked == [("s", ["old"])]
