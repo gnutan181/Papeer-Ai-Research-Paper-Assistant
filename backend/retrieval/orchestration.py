@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from langchain_core.documents import Document
@@ -120,22 +121,26 @@ def retrieve_uploaded_evidence(
     if not unique_queries or (filters or {}).get("document_ids") == []:
         return []
 
+    # Both indexes are searched at the same time; neither waits for the other.
     rankings: dict[str, list[RetrievalHit]] = {}
-    try:
-        legacy = search_candidates(unique_queries, session_id, k, filters)
-        rankings["legacy_hybrid"] = [
-            _legacy_hit(document, rank) for rank, document in enumerate(legacy, 1)
-        ]
-    except Exception as exc:  # noqa: BLE001 - multimodal can still provide evidence.
-        logger.warning("Legacy hybrid retrieval failed (%s)", type(exc).__name__)
-
-    try:
-        multimodal = multimodal_factory(settings).search_many(
-            unique_queries, session_id, limit=max(k * 3, 12), filters=filters
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        legacy = pool.submit(search_candidates, unique_queries, session_id, k, filters)
+        multimodal = pool.submit(
+            lambda: multimodal_factory(settings).search_many(
+                unique_queries, session_id, limit=max(k * 3, 12), filters=filters
+            )
         )
-        rankings["multimodal"] = multimodal
-    except Exception as exc:  # noqa: BLE001 - the hybrid path remains available.
-        logger.warning("Multimodal retrieval failed (%s)", type(exc).__name__)
+        try:
+            rankings["legacy_hybrid"] = [
+                _legacy_hit(document, rank)
+                for rank, document in enumerate(legacy.result(), 1)
+            ]
+        except Exception as exc:  # noqa: BLE001 - multimodal can still provide evidence.
+            logger.warning("Legacy hybrid retrieval failed (%s)", type(exc).__name__)
+        try:
+            rankings["multimodal"] = multimodal.result()
+        except Exception as exc:  # noqa: BLE001 - the hybrid path remains available.
+            logger.warning("Multimodal retrieval failed (%s)", type(exc).__name__)
 
     fused = deduplicate_hits(reciprocal_rank_fusion(rankings))
     if not fused:

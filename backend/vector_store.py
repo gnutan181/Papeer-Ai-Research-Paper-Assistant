@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -56,6 +57,8 @@ UPSERT_MAX_ATTEMPTS = 4
 _collection_lock = threading.Lock()
 _embeddings: Any | None = None
 _client: QdrantClient | None = None
+# The client and collection already checked, so questions skip two round trips.
+_collection_ready: tuple[QdrantClient, str] | None = None
 
 
 def document_id_for_bytes(content: bytes) -> str:
@@ -154,9 +157,15 @@ def _collection_name() -> str:
 
 
 def _ensure_collection() -> None:
-    """Create and verify the sole collection before reading or writing points."""
+    """Create and verify the sole collection before reading or writing points.
+
+    Done once per client: later calls cost nothing."""
+    global _collection_ready
     client = _get_client()
     collection_name = _collection_name()
+    ready = _collection_ready
+    if ready is not None and ready[0] is client and ready[1] == collection_name:
+        return
     with _collection_lock:
         if not client.collection_exists(collection_name):
             client.create_collection(
@@ -171,6 +180,7 @@ def _ensure_collection() -> None:
                 ("expires_at", PayloadSchemaType.DATETIME),
             ):
                 client.create_payload_index(collection_name, field_name, field_type)
+            _collection_ready = (client, collection_name)
             return
 
         info = client.get_collection(collection_name)
@@ -183,6 +193,7 @@ def _ensure_collection() -> None:
                 f"Qdrant collection '{collection_name}' uses {configured_dimension} dimensions; "
                 f"{EMBEDDING_MODEL} requires {EMBEDDING_DIM}. Create or migrate the collection first."
             )
+        _collection_ready = (client, collection_name)
 
 
 def _session_filter(session_id: str) -> Filter:
@@ -540,14 +551,27 @@ def search_candidates(
     or lexical scan cannot discard candidates produced by the others.
     """
     _ensure_collection()
-    rankings: list[list[Document]] = []
-    for query in dict.fromkeys(q.strip() for q in queries if q.strip()):
+    searches = [
+        (source_name, source, query)
+        for query in dict.fromkeys(q.strip() for q in queries if q.strip())
         for source_name, source in (
             ("dense", _dense_search),
             ("bm25", _lexical_search),
-        ):
+        )
+    ]
+    if not searches:
+        return []
+    # Each search is a Qdrant round trip; they run at the same time and are
+    # fused in their original order, so the ranking is unchanged.
+    rankings: list[list[Document]] = []
+    with ThreadPoolExecutor(max_workers=len(searches)) as pool:
+        futures = [
+            (source_name, pool.submit(source, query, session_id, filters, max(k * 4, 12)))
+            for source_name, source, query in searches
+        ]
+        for source_name, future in futures:
             try:
-                rankings.append(source(query, session_id, filters, max(k * 4, 12)))
+                rankings.append(future.result())
             except Exception as exc:  # noqa: BLE001 - retrieve from surviving sources.
                 logger.warning(
                     "Legacy %s retrieval failed for one query variant (%s)",

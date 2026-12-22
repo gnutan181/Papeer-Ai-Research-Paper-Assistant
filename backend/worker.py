@@ -152,6 +152,9 @@ def _forget_connections(**_kwargs: object) -> None:
     get_store.cache_clear()
     get_session_factory.cache_clear()
     providers.get_redis.cache_clear()
+    from backend.retrieval.multimodal_store import shared_client
+
+    shared_client.cache_clear()
 
 
 @signals.worker_shutting_down.connect

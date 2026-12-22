@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 from qdrant_client import QdrantClient
@@ -65,14 +67,18 @@ def session_filter(session_id: str) -> Filter:
     )
 
 
+@lru_cache(maxsize=4)
+def shared_client(url: str | None, api_key: str | None) -> QdrantClient:
+    """One client per process, so a question reuses its open connection
+    instead of starting a new one (a TLS handshake to Qdrant Cloud)."""
+    return QdrantClient(url=url, api_key=api_key, timeout=30)
+
+
 class MultimodalStore:
     def __init__(self, settings: Settings, client: QdrantClient | None = None) -> None:
         self.settings, self.client = (
             settings,
-            client
-            or QdrantClient(
-                url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=30
-            ),
+            client or shared_client(settings.qdrant_url, settings.qdrant_api_key),
         )
         self._retention_indexes_ready = False
 
@@ -253,55 +259,59 @@ class MultimodalStore:
         limit: int = 6,
         filters: dict[str, Any] | None = None,
     ) -> list[RetrievalHit]:
-        """Search every query variant and both applicable named vectors."""
-        rankings: dict[str, list[RetrievalHit]] = {}
-        search_visual = False
-        if self.settings.enable_image_embeddings:
-            try:
-                search_visual = self._has_visual_elements(session_id, filters)
-            except Exception as exc:  # noqa: BLE001 - failure must not broaden search.
-                import logging
+        """Search every query variant and both applicable named vectors.
 
-                logging.getLogger(__name__).warning(
-                    "Multimodal visual availability check failed (%s)",
-                    type(exc).__name__,
-                )
-        for index, query in enumerate(
-            dict.fromkeys(q.strip() for q in queries if q.strip())
-        ):
-            try:
-                rankings[f"multimodal_text:{index}"] = self._query(
-                    embed_texts([query])[0],
-                    "text_dense",
-                    session_id,
-                    limit * 3,
-                    filters,
-                )
-            except Exception as exc:  # noqa: BLE001 - one source/variant is optional.
-                import logging
+        The Qdrant round trips run at the same time; results are fused in the
+        same order as before, so the ranking is unchanged."""
+        log = logging.getLogger(__name__)
+        variants = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
 
-                logging.getLogger(__name__).warning(
-                    "Multimodal text retrieval failed for query variant %d (%s)",
-                    index,
-                    type(exc).__name__,
-                )
-            if search_visual:
+        def text(query: str) -> list[RetrievalHit]:
+            return self._query(
+                embed_texts([query])[0], "text_dense", session_id, limit * 3, filters
+            )
+
+        def visual(query: str) -> list[RetrievalHit]:
+            return self._query(
+                embed_visual_texts([query])[0], "visual_dense", session_id, limit * 3, filters
+            )
+
+        with ThreadPoolExecutor(max_workers=2 * len(variants) + 1) as pool:
+            has_visual = (
+                pool.submit(self._has_visual_elements, session_id, filters)
+                if self.settings.enable_image_embeddings
+                else None
+            )
+            texts = [pool.submit(text, query) for query in variants]
+            search_visual = False
+            if has_visual is not None:
                 try:
-                    rankings[f"multimodal_visual:{index}"] = self._query(
-                        embed_visual_texts([query])[0],
-                        "visual_dense",
-                        session_id,
-                        limit * 3,
-                        filters,
+                    search_visual = has_visual.result()
+                except Exception as exc:  # noqa: BLE001 - failure must not broaden search.
+                    log.warning(
+                        "Multimodal visual availability check failed (%s)",
+                        type(exc).__name__,
                     )
-                except Exception as exc:  # noqa: BLE001 - visual retrieval is optional.
-                    import logging
-
-                    logging.getLogger(__name__).warning(
-                        "Multimodal visual retrieval failed for query variant %d (%s)",
+            visuals = [pool.submit(visual, query) for query in variants] if search_visual else []
+            rankings: dict[str, list[RetrievalHit]] = {}
+            for index in range(len(variants)):
+                try:
+                    rankings[f"multimodal_text:{index}"] = texts[index].result()
+                except Exception as exc:  # noqa: BLE001 - one source/variant is optional.
+                    log.warning(
+                        "Multimodal text retrieval failed for query variant %d (%s)",
                         index,
                         type(exc).__name__,
                     )
+                if visuals:
+                    try:
+                        rankings[f"multimodal_visual:{index}"] = visuals[index].result()
+                    except Exception as exc:  # noqa: BLE001 - visual retrieval is optional.
+                        log.warning(
+                            "Multimodal visual retrieval failed for query variant %d (%s)",
+                            index,
+                            type(exc).__name__,
+                        )
         return deduplicate_hits(reciprocal_rank_fusion(rankings))[:limit]
 
     def search(
