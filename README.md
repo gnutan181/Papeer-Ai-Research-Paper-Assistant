@@ -30,6 +30,34 @@ cross-encoder reranking → parent page context → cited answer`
 - Every grounded answer includes stable `[S#]` citations with PDF page numbers
   or web URLs. It abstains when the retrieved sources cannot support a claim.
 
+## Where an answer came from
+
+Each `[S1]`, `[S2]`, ... in an answer, and each source chip under it, opens a
+panel beside the chat. It shows the passage the answer used and the original:
+
+- **Uploaded PDF**: the file itself, opened at the cited page. Text and
+  Markdown files are shown as plain text.
+- **ArXiv paper**: title, authors, date and abstract, links to arXiv, and the
+  PDF at the cited page. The API downloads the PDF from arxiv.org once and keeps
+  it in the asset store; the browser never contacts arXiv for the preview.
+- **Web page**: a link to the page. Papers found by a claim check are listed
+  the same way, with a preview when they are on arXiv.
+
+`/api/chat` returns the sources beside the answer (`sources`: id, label, title,
+page, type, link, document and ArXiv id, and the passage, up to 1,500
+characters). The panel reads:
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/documents/{id}/versions/{version}/source` | What the document is and where its original can be seen |
+| `GET /api/documents/{id}/versions/{version}/file` | The uploaded file, only to its owner |
+| `GET /api/arxiv/{arxiv_id}` | The paper's details from the arXiv API |
+| `GET /api/arxiv/{arxiv_id}/pdf` | The paper's PDF |
+
+Only new-style ArXiv ids (`2310.06825`, with an optional version) are accepted,
+so these routes cannot be used to fetch anything other than arXiv. Papers added
+before this change are found again from the title or id they were added with.
+
 ## LangGraph safeguards
 
 The graph relevance-grades retrieved context, rewrites once when needed, then
