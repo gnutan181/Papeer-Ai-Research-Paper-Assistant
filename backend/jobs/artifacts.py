@@ -25,7 +25,7 @@ NAMES = ("content.json", "vectors.npz", "scan.json")
 # What indexing and the safety scan read from a chunk.
 METADATA = (
     "title", "page_number", "page", "parent_id", "parent_content",
-    "contextual_content", "url", "source", "chunk_index",
+    "contextual_content", "url", "source", "chunk_index", "arxiv_id",
 )
 
 

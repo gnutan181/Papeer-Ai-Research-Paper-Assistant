@@ -24,11 +24,16 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import ProgrammingError
 
-from backend import providers, services
+from backend import arxiv_papers, providers, services
 from backend.api_http import RequestContext, add_error_handlers
 from backend.audio.transcription import TranscriptionError, transcribe_audio
 from backend.auth import current_admin, current_user
@@ -39,6 +44,7 @@ from backend.config import (
     load_settings,
 )
 from backend.db import Job, SourceType, Stage, Status, get_session_factory
+from backend.ingestion.asset_store import is_missing
 from backend.ingestion.pipeline import make_asset_store
 from backend.ingestion.validators import (
     ValidationError,
@@ -466,6 +472,109 @@ def retry_job(job_id: uuid.UUID, user: User) -> JobOut:
     return JobOut.of(job)
 
 
+# ── Sources of answers ────────────────────────────────────────────────────────
+# An answer names each source's document as "<document id>:<version>", the
+# version that was searched. The side panel asks here what it can show.
+
+# Not kept in shared caches, and never sniffed into another type.
+_FILE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+# Text files are shown as plain text; Markdown is not rendered as HTML.
+_PREVIEW_TYPES = {".pdf": "application/pdf"}
+
+
+class SourceOut(BaseModel):
+    document_id: uuid.UUID
+    version: int
+    title: str
+    source_type: SourceType
+    media_type: str | None  # of file_url
+    file_url: str | None  # the original file, for an inline preview
+    web_url: str | None  # a web page added by link
+    arxiv_id: str | None
+
+
+def _preview_type(name: str) -> str:
+    suffix = PurePosixPath(name).suffix.lower()
+    return _PREVIEW_TYPES.get(suffix, "text/plain; charset=utf-8")
+
+
+def _arxiv_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, arxiv_papers.PaperNotFoundError):
+        return HTTPException(404, "ArXiv has no paper with this id.")
+    return HTTPException(502, "ArXiv could not be reached. Please try again.")
+
+
+@app.get("/api/documents/{document_id}/versions/{version}/source")
+def document_source(document_id: uuid.UUID, version: int, user: User) -> SourceOut:
+    """What an answer's source is, and where its original can be seen."""
+    item = get_store().get_version(user, document_id, version)
+    document, job = item.document, item.job
+    base = f"/api/documents/{document.id}/versions/{version}"
+    file_url = media_type = web_url = arxiv_id = None
+    if document.source_type == SourceType.UPLOAD and job.file_key:
+        file_url, media_type = f"{base}/file", _preview_type(job.source_ref)
+    elif document.source_type == SourceType.URL:
+        web_url = job.source_ref if job.source_ref.startswith("https://") else None
+    elif document.source_type == SourceType.ARXIV:
+        try:
+            arxiv_id = arxiv_papers.resolve(job.source_ref.removeprefix(ARXIV_PREFIX))
+        except (arxiv_papers.PaperNotFoundError, arxiv_papers.ArxivUnavailableError):
+            arxiv_id = None  # the panel still shows the passage
+        if arxiv_id:
+            file_url, media_type = f"/api/arxiv/{arxiv_id}/pdf", "application/pdf"
+    return SourceOut(
+        document_id=document.id,
+        version=version,
+        title=document.title,
+        source_type=document.source_type,
+        media_type=media_type,
+        file_url=file_url,
+        web_url=web_url,
+        arxiv_id=arxiv_id,
+    )
+
+
+@app.get("/api/documents/{document_id}/versions/{version}/file")
+def document_file(document_id: uuid.UUID, version: int, user: User) -> Response:
+    """The uploaded file itself, to preview beside an answer."""
+    job = get_store().get_version(user, document_id, version).job
+    if not job.file_key:
+        raise HTTPException(404, "This source has no uploaded file.")
+    try:
+        data = make_asset_store(get_settings()).get(job.file_key)
+    except Exception as exc:  # noqa: BLE001
+        if is_missing(exc):
+            raise HTTPException(404, "The original file is no longer available.") from None
+        logger.warning("File read failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "The file could not be read. Please try again.") from None
+    return Response(data, media_type=_preview_type(job.source_ref), headers=_FILE_HEADERS)
+
+
+@app.get("/api/arxiv/{arxiv_id}")
+def arxiv_paper(arxiv_id: str, _user: User) -> dict:
+    """Title, authors, abstract and links of an ArXiv paper."""
+    try:
+        return arxiv_papers.paper_details(arxiv_papers.check_id(arxiv_id))
+    except ValueError:
+        raise ValidationError("That is not an ArXiv id.") from None
+    except (arxiv_papers.PaperNotFoundError, arxiv_papers.ArxivUnavailableError) as exc:
+        raise _arxiv_error(exc) from None
+
+
+@app.get("/api/arxiv/{arxiv_id}/pdf")
+def arxiv_pdf(arxiv_id: str, _user: User) -> Response:
+    """An ArXiv paper's PDF, through this server so it previews in the page."""
+    try:
+        data = arxiv_papers.paper_pdf(
+            arxiv_papers.check_id(arxiv_id), make_asset_store(get_settings())
+        )
+    except ValueError:
+        raise ValidationError("That is not an ArXiv id.") from None
+    except (arxiv_papers.PaperNotFoundError, arxiv_papers.ArxivUnavailableError) as exc:
+        raise _arxiv_error(exc) from None
+    return Response(data, media_type="application/pdf", headers=_FILE_HEADERS)
+
+
 # ── Administration ────────────────────────────────────────────────────────────
 
 
@@ -507,7 +616,7 @@ def admin_retry(job_id: uuid.UUID, admin: Admin) -> AdminJobOut:
 def chat(body: ChatIn, user: User) -> dict:
     searchable = get_store().searchable(user)
     history = [item.model_dump() for item in body.history]
-    answer = services.answer_question(
+    answer = services.ask(
         get_graph(),
         body.message.strip(),
         history,
@@ -515,7 +624,11 @@ def chat(body: ChatIn, user: User) -> dict:
         searchable,
         conversation_id=str(body.conversation_id) if body.conversation_id else None,
     )
-    return {"answer": answer, "error": answer == services.CHAT_ERROR}
+    return {
+        "answer": answer.text,
+        "error": answer.text == services.CHAT_ERROR,
+        "sources": answer.sources,
+    }
 
 
 @app.post("/api/btw")

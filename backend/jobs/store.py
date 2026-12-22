@@ -256,6 +256,24 @@ class JobStore:
                 raise NotFoundError("Document not found.")
             return Item(*row)
 
+    def get_version(self, user_id: uuid.UUID, document_id: uuid.UUID, version: int) -> Item:
+        """One version of a user's document, with the job that processed it.
+        For an answer's source, which names the version that was searched."""
+        with self._sessions() as db:
+            row = db.execute(
+                select(Document, Job)
+                .join(Job, Job.document_id == Document.id)
+                .where(
+                    Document.user_id == user_id,
+                    Document.id == document_id,
+                    Document.deleted_at.is_(None),
+                    Job.document_version == version,
+                )
+            ).first()
+            if row is None:
+                raise NotFoundError("Document not found.")
+            return Item(*row)
+
     def get_job(self, user_id: uuid.UUID | None, job_id: uuid.UUID) -> Job:
         """``user_id=None`` is for administrators only."""
         with self._sessions() as db:

@@ -55,6 +55,8 @@ class RAGState(MessagesState):
     claim_source: str | None
     superseding_papers: list[dict] | None
     answer: str | None
+    # Where a grounded answer came from: one entry per [S1], [S2], ...
+    sources: list[dict]
     is_relevant: bool | None
     rewrite_count: int
     search_filters: dict
@@ -730,14 +732,99 @@ def verify_claim_node(state: RAGState) -> dict:
     }
 
 
+# Longest passage returned with a source; the whole page stays in the index.
+MAX_SOURCE_EXCERPT_CHARS = 1500
+# New-style ArXiv ids (2007 onwards), with an optional version.
+_ARXIV_ID = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$")
+_ARXIV_URL = re.compile(
+    r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/?$",
+    re.IGNORECASE,
+)
+
+
+def _web_link(value) -> str | None:
+    return value if isinstance(value, str) and value.startswith(("https://", "http://")) else None
+
+
+def arxiv_id_of(url: str | None) -> str | None:
+    """The bare ArXiv id of an arxiv.org abstract or PDF link, else None."""
+    match = _ARXIV_URL.match(url or "")
+    return match.group(1) if match else None
+
+
+def _excerpt(text: str) -> str:
+    text = text.strip()
+    if len(text) > MAX_SOURCE_EXCERPT_CHARS:
+        text = text[:MAX_SOURCE_EXCERPT_CHARS].rstrip() + "…"
+    return text
+
+
+def source_entries(docs: list[Document]) -> list[dict]:
+    """Where each numbered source came from, for the sources side panel.
+
+    Only metadata the pipeline itself wrote is passed on, and checked: a page
+    must be a positive number, a link must be a web link, and an ArXiv id
+    must look like one.
+    """
+    entries = []
+    for i, doc in enumerate(docs, start=1):
+        metadata = getattr(doc, "metadata", {}) or {}
+        label = metadata.get("citation_label") or metadata.get("document_title") or "Source"
+        page = metadata.get("page_number")
+        url = _web_link(metadata.get("source_url"))
+        arxiv_id = metadata.get("arxiv_id")
+        if not (isinstance(arxiv_id, str) and _ARXIV_ID.match(arxiv_id)):
+            arxiv_id = arxiv_id_of(url)
+        document_id = metadata.get("document_id")
+        if not (isinstance(page, int) and not isinstance(page, bool) and page > 0):
+            page = None
+        entries.append(
+            {
+                "id": f"S{i}",
+                "label": str(label),
+                "title": str(metadata.get("document_title") or label),
+                "page": page,
+                "source_type": metadata.get("source_type"),
+                "url": url,
+                "document_id": str(document_id) if document_id else None,
+                "arxiv_id": arxiv_id,
+                "excerpt": _excerpt(str(metadata.get("matched_chunk") or doc.page_content or "")),
+            }
+        )
+    return entries
+
+
+def paper_entries(papers: list[dict]) -> list[dict]:
+    """The papers a claim check found, as sources: ArXiv ones can be previewed."""
+    entries = []
+    for i, paper in enumerate(papers, start=1):
+        url = _web_link(paper.get("url"))
+        title = str(paper.get("title") or "Paper")
+        entries.append(
+            {
+                "id": f"P{i}",
+                "label": title,
+                "title": title,
+                "page": None,
+                "source_type": "web",
+                "url": url,
+                "document_id": None,
+                "arxiv_id": arxiv_id_of(url),
+                "excerpt": _excerpt(str(paper.get("summary") or "")),
+            }
+        )
+    return entries
+
+
 def generate_answer_node(state: RAGState) -> dict:
     route = state.get("route")
+    sources: list[dict] = []
     query = state["query"]
 
     # A retrieval-rail failure blocks the request (fail closed).
     if state.get("guardrail_message"):
         answer = state["guardrail_message"]
-        return {"answer": answer, "messages": [AIMessage(content=answer)]}
+        return {"answer": answer, "sources": [], "messages": [AIMessage(content=answer)]}
 
     # Only model-written answers go through the output rail.
     llm_generated = route in {"verify_claim", "direct_answer"}
@@ -778,19 +865,19 @@ def generate_answer_node(state: RAGState) -> dict:
                         for i, doc in enumerate(docs, start=1)
                     ]
                     answer, _ = validate_citations(answer, evidence)
-                citations = []
-                for i, doc in enumerate(docs, start=1):
-                    label = doc.metadata.get("citation_label") or doc.metadata.get(
-                        "document_title", "Source"
-                    )
-                    url = doc.metadata.get("source_url")
-                    citations.append(f"[S{i}] {label}" + (f" — {url}" if url else ""))
+                sources = source_entries(docs)
+                citations = [
+                    f"[{item['id']}] {item['label']}"
+                    + (f" — {item['url']}" if item["url"] else "")
+                    for item in sources
+                ]
                 answer = f"{answer}\n\n**Sources**\n" + "\n".join(citations)
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
         papers = state.get("superseding_papers") or []
         claim_text = state["query"]
+        sources = paper_entries(papers)
         if papers:
             papers_block = "\n\n".join(
                 f"{i + 1}. **{p['title']}**\n   {p['summary']}\n   Link: {p['url']}"
@@ -824,9 +911,9 @@ def generate_answer_node(state: RAGState) -> dict:
     if llm_generated:
         verdict = guard_output(str(answer), settings)
         if not verdict.allowed:
-            answer = verdict.message
+            answer, sources = verdict.message, []
 
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    return {"answer": answer, "sources": sources, "messages": [AIMessage(content=answer)]}
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────

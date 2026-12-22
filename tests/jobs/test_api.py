@@ -9,10 +9,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
-from backend import api, auth, metrics, providers, services
+from backend import api, arxiv_papers, auth, metrics, providers, services
 from backend.auth import Principal
 from backend.db import Status
 from backend.ingestion.asset_store import LocalAssetStore
+from backend.ingestion.pipeline import make_asset_store
 from backend.jobs.store import JobStore
 
 pytestmark = pytest.mark.integration
@@ -62,11 +63,12 @@ def test_every_route_needs_a_token(client):
             continue
         path = route.path.replace("{document_id}", str(uuid.uuid4()))
         path = path.replace("{job_id}", str(uuid.uuid4()))
+        path = path.replace("{version}", "1").replace("{arxiv_id}", "1706.03762")
         for method in route.methods - {"HEAD"}:
             options = bodies.get(route.path, {}) if method == "POST" else {}
             assert client.request(method, path, **options).status_code == 401, (method, path)
             checked += 1
-    assert checked == 17
+    assert checked == 21
 
 
 def test_an_upload_returns_ids_at_once(client, system, user):
@@ -248,13 +250,16 @@ def test_dead_letters_are_for_administrators(client, system, user, limits):
 def test_chat_uses_only_complete_documents(client, system, user, monkeypatch):
     seen = []
     monkeypatch.setattr(api, "get_graph", lambda: None)
+    sources = [{"id": "S1", "document_id": "d:1"}]
     monkeypatch.setattr(
-        services, "answer_question", lambda *args, **_: seen.append(args[3:]) or "ok"
+        services,
+        "ask",
+        lambda *args, **_: seen.append(args[3:]) or services.Answer("ok", sources),
     )
     added = _upload(client, user).json()
     for _ in range(2):
         response = client.post("/api/chat", json={"message": "hi"}, headers=_as(user))
-        assert response.json() == {"answer": "ok", "error": False}
+        assert response.json() == {"answer": "ok", "error": False, "sources": sources}
         system.settle()
     assert seen == [(str(user), {}), (str(user), {f"{added['document_id']}:1": "paper"})]
 
@@ -290,3 +295,129 @@ def test_metrics(client, system, user, monkeypatch):
     assert len([name for name, _ in itertools.groupby(names)]) == len(set(names))
     monkeypatch.setattr(providers, "usage_today", lambda: 1 / 0)
     assert "papeer_redis_up 0.0" in metrics.render(system.sessions)
+
+
+# ── Sources of answers ────────────────────────────────────────────────────────
+
+PDF = b"%PDF-1.4\n%fake but enough for the route\n"
+
+
+def _source(client, user, document_id, version=1, part="source"):
+    path = f"/api/documents/{document_id}/versions/{version}/{part}"
+    return client.get(path, headers=_as(user))
+
+
+def test_an_uploaded_pdf_can_be_previewed_by_its_owner_only(client, user):
+    added = _upload(client, user, PDF, name="attention.pdf").json()
+    body = _source(client, user, added["document_id"]).json()
+    file_url = f"/api/documents/{added['document_id']}/versions/1/file"
+    assert body | {"document_id": None} == {
+        "document_id": None,
+        "version": 1,
+        "title": "attention",
+        "source_type": "upload",
+        "media_type": "application/pdf",
+        "file_url": file_url,
+        "web_url": None,
+        "arxiv_id": None,
+    }
+    response = client.get(file_url, headers=_as(user))
+    assert response.status_code == 200 and response.content == PDF
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["cache-control"] == "private, no-store"
+
+    stranger = uuid.uuid4()
+    assert _source(client, stranger, added["document_id"]).status_code == 404
+    assert _source(client, stranger, added["document_id"], part="file").status_code == 404
+    assert _source(client, user, added["document_id"], version=2).status_code == 404
+
+
+def test_text_files_are_shown_as_plain_text(client, user):
+    added = _upload(client, user, b"# Notes\n<script>x</script>", name="notes.md").json()
+    assert _source(client, user, added["document_id"]).json()["media_type"].startswith(
+        "text/plain"
+    )
+    response = _source(client, user, added["document_id"], part="file")
+    assert response.headers["content-type"].startswith("text/plain")
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_a_lost_file_says_so(client, system, user):
+    added = _upload(client, user, PDF, name="gone.pdf").json()
+    job = system.store.get_version(user, uuid.UUID(added["document_id"]), 1).job
+    make_asset_store(system.settings).delete(job.file_key)
+    response = _source(client, user, added["document_id"], part="file")
+    assert response.status_code == 404 and "no longer available" in response.json()["detail"]
+
+
+def test_web_and_arxiv_sources(client, user, monkeypatch):
+    page = client.post(
+        "/api/documents/urls", json={"text": "https://example.org/post"}, headers=_as(user)
+    ).json()[0]
+    body = _source(client, user, page["document_id"]).json()
+    assert (body["web_url"], body["file_url"], body["arxiv_id"]) == (
+        "https://example.org/post",
+        None,
+        None,
+    )
+
+    asked = []
+    monkeypatch.setattr(arxiv_papers, "resolve", lambda q: asked.append(q) or "1706.03762")
+    paper = client.post(
+        "/api/documents/arxiv", json={"query": "Attention is all you need"}, headers=_as(user)
+    ).json()
+    body = _source(client, user, paper["document_id"]).json()
+    assert asked == ["Attention is all you need"]
+    assert (body["source_type"], body["arxiv_id"], body["file_url"], body["media_type"]) == (
+        "arxiv",
+        "1706.03762",
+        "/api/arxiv/1706.03762/pdf",
+        "application/pdf",
+    )
+    assert _source(client, user, paper["document_id"], part="file").status_code == 404
+
+    def offline(_query):
+        raise arxiv_papers.ArxivUnavailableError
+
+    monkeypatch.setattr(arxiv_papers, "resolve", offline)
+    body = _source(client, user, paper["document_id"]).json()
+    assert (body["arxiv_id"], body["file_url"]) == (None, None)
+
+
+def test_arxiv_details_and_pdf(client, system, user, monkeypatch):
+    feed = (
+        b'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+        b"<title>Attention Is All\n You Need</title><summary> We propose. </summary>"
+        b"<published>2017-06-12T17:57:34Z</published>"
+        b"<author><name>Ashish Vaswani</name></author><author><name>Noam Shazeer</name></author>"
+        b"</entry></feed>"
+    )
+    fetched = []
+
+    def fetch(url, limit):
+        fetched.append(url)
+        return feed if "export.arxiv.org" in url else PDF
+
+    monkeypatch.setattr(arxiv_papers, "_fetch", fetch)
+    arxiv_papers.paper_details.cache_clear()
+    details = client.get("/api/arxiv/1706.03762v7", headers=_as(user)).json()
+    assert details == {
+        "arxiv_id": "1706.03762",
+        "title": "Attention Is All You Need",
+        "authors": ["Ashish Vaswani", "Noam Shazeer"],
+        "summary": "We propose.",
+        "published": "2017-06-12",
+        "abs_url": "https://arxiv.org/abs/1706.03762",
+        "pdf_url": "https://arxiv.org/pdf/1706.03762",
+    }
+    for _ in range(2):  # downloaded once, then kept
+        response = client.get("/api/arxiv/1706.03762/pdf", headers=_as(user))
+        assert response.status_code == 200 and response.content == PDF
+    assert fetched == [
+        "https://export.arxiv.org/api/query?id_list=1706.03762v7",
+        "https://arxiv.org/pdf/1706.03762",
+    ]
+    # Only ArXiv ids reach arxiv.org: nothing else can be fetched through here.
+    for bad in ("evil.example", "1706.03762@evil", "..%2Fsecret"):
+        assert client.get(f"/api/arxiv/{bad}/pdf", headers=_as(user)).status_code in {400, 404}
+    assert len(fetched) == 2

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -25,6 +26,13 @@ def cleanup_expired(settings: Settings) -> None:
     MultimodalStore(settings).delete_expired(make_asset_store(settings))
 
 
+@dataclass(frozen=True)
+class Answer:
+    text: str
+    # Where each [S1], [S2], ... came from (see rag_graph.source_entries).
+    sources: list[dict] = field(default_factory=list)
+
+
 def answer_question(
     graph,
     question: str,
@@ -33,6 +41,18 @@ def answer_question(
     documents: dict[str, str],
     conversation_id: str | None = None,
 ) -> str:
+    """The answer text alone; see ask() for its sources."""
+    return ask(graph, question, history, user_id, documents, conversation_id).text
+
+
+def ask(
+    graph,
+    question: str,
+    history: list[dict[str, str]],
+    user_id: str,
+    documents: dict[str, str],
+    conversation_id: str | None = None,
+) -> Answer:
     """Run the grounded LangGraph workflow; history ends before this question.
 
     ``documents`` is {id: title} of what this user may search. ``conversation_id``
@@ -65,6 +85,7 @@ def answer_question(
                     "claim_source": None,
                     "superseding_papers": [],
                     "answer": None,
+                    "sources": [],
                     "is_relevant": None,
                     "rewrite_count": 0,
                     "search_filters": {},
@@ -76,7 +97,7 @@ def answer_question(
             )
             answer = result.get("answer") or "No response generated."
             root.update(output=answer, metadata={"route": result.get("route")})
-        return answer
+        return Answer(answer, list(result.get("sources") or []))
     except Exception:
         logger.exception("Grounded response failed")
-        return CHAT_ERROR
+        return Answer(CHAT_ERROR)

@@ -1,0 +1,200 @@
+"""The sources behind an answer, for the side panel that previews them."""
+
+import os
+
+os.environ.setdefault("GROQ_API_KEY", "test")
+os.environ.setdefault("QDRANT_URL", "https://qdrant.example.test")
+os.environ.setdefault("QDRANT_API_KEY", "test")
+os.environ.setdefault("TAVILY_API_KEY", "test")
+
+from types import SimpleNamespace
+
+import pytest
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
+
+from backend import arxiv_papers, rag_graph, services
+from backend.guardrails import GuardResult
+from backend.ingestion.asset_store import LocalAssetStore
+
+
+def _paper(**metadata):
+    return Document(
+        page_content="Whole page text.",
+        metadata={
+            "document_id": "doc-1:1",
+            "document_title": "Attention",
+            "page_number": 3,
+            "source_type": "pdf",
+            "citation_label": "Attention, p. 3",
+            "matched_chunk": "Self-attention relates positions.",
+            **metadata,
+        },
+    )
+
+
+def test_each_source_says_where_it_came_from():
+    web = Document(
+        page_content="A web page.",
+        metadata={
+            "document_title": "Blog",
+            "source_type": "web",
+            "source_url": "https://example.com/post",
+            "citation_label": "Blog",
+        },
+    )
+    sneaky = _paper(
+        source_url="javascript:alert(1)", page_number="3", document_id=None, arxiv_id="../x"
+    )
+    first, second, third = rag_graph.source_entries([_paper(arxiv_id="1706.03762"), web, sneaky])
+    assert first == {
+        "id": "S1",
+        "label": "Attention, p. 3",
+        "title": "Attention",
+        "page": 3,
+        "source_type": "pdf",
+        "url": None,
+        "document_id": "doc-1:1",
+        "arxiv_id": "1706.03762",
+        "excerpt": "Self-attention relates positions.",
+    }
+    assert (second["id"], second["url"], second["excerpt"], second["arxiv_id"]) == (
+        "S2",
+        "https://example.com/post",
+        "A web page.",
+        None,
+    )
+    # Odd metadata is dropped rather than trusted.
+    assert (third["url"], third["page"], third["document_id"], third["arxiv_id"]) == (
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+def test_arxiv_links_name_their_paper():
+    assert rag_graph.arxiv_id_of("https://arxiv.org/abs/2310.06825v2") == "2310.06825"
+    assert rag_graph.arxiv_id_of("https://arxiv.org/pdf/1706.03762.pdf") == "1706.03762"
+    assert rag_graph.arxiv_id_of("https://arxiv.org.evil.test/abs/1706.03762") is None
+    assert rag_graph.arxiv_id_of("https://example.com/abs/1706.03762") is None
+    assert rag_graph.arxiv_id_of(None) is None
+    web = Document(page_content="x", metadata={"source_url": "https://arxiv.org/abs/1706.03762"})
+    assert rag_graph.source_entries([web])[0]["arxiv_id"] == "1706.03762"
+
+
+def test_long_passages_are_shortened():
+    (entry,) = rag_graph.source_entries([_paper(matched_chunk="x" * 5000)])
+    assert len(entry["excerpt"]) == rag_graph.MAX_SOURCE_EXCERPT_CHARS + 1
+    assert entry["excerpt"].endswith("…")
+
+
+def _answer(monkeypatch, text, allowed=True, **state):
+    monkeypatch.setattr(
+        rag_graph, "llm", SimpleNamespace(invoke=lambda *_a: AIMessage(content=text))
+    )
+    monkeypatch.setattr(
+        rag_graph,
+        "guard_output",
+        lambda *_a: GuardResult(
+            allowed, "allow" if allowed else "unsafe", None if allowed else "Withheld."
+        ),
+    )
+    return rag_graph.generate_answer_node(
+        {
+            "route": "retrieve",
+            "query": "q",
+            "retrieved_docs": [_paper()],
+            "is_relevant": True,
+            **state,
+        }
+    )
+
+
+def test_grounded_answers_return_their_sources(monkeypatch):
+    result = _answer(monkeypatch, "Positions are related [S1].")
+    assert [item["id"] for item in result["sources"]] == ["S1"]
+    assert "**Sources**\n[S1] Attention, p. 3" in result["answer"]
+
+
+def test_withheld_answers_return_no_sources(monkeypatch):
+    result = _answer(monkeypatch, "Something unsafe.", allowed=False)
+    assert (result["answer"], result["sources"]) == ("Withheld.", [])
+
+
+def test_claim_checks_return_the_papers_they_found(monkeypatch):
+    papers = [
+        {"title": "Newer", "url": "https://arxiv.org/abs/2401.00001", "summary": "Better."},
+        {"title": "Blog", "url": "https://example.com", "summary": "Context."},
+    ]
+    result = _answer(
+        monkeypatch, "", route="verify_claim", claim_verdict="Outdated.", superseding_papers=papers
+    )
+    assert [(s["id"], s["arxiv_id"], s["excerpt"]) for s in result["sources"]] == [
+        ("P1", "2401.00001", "Better."),
+        ("P2", None, "Context."),
+    ]
+
+
+def test_ask_returns_text_and_sources():
+    class Graph:
+        def invoke(self, state, config=None):
+            assert state["sources"] == []
+            return {"answer": "A [S1]", "sources": [{"id": "S1"}]}
+
+    answer = services.ask(Graph(), "q", [], "user", {})
+    assert (answer.text, answer.sources) == ("A [S1]", [{"id": "S1"}])
+    assert services.answer_question(Graph(), "q", [], "user", {}) == "A [S1]"
+
+
+# ── ArXiv papers ──────────────────────────────────────────────────────────────
+
+
+def test_an_unknown_paper_is_not_found():
+    feed = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Error</title></entry></feed>'
+    with pytest.raises(arxiv_papers.PaperNotFoundError):
+        arxiv_papers.parse_feed(feed, "9999.99999")
+    with pytest.raises(arxiv_papers.ArxivUnavailableError):
+        arxiv_papers.parse_feed(b"<html>busy", "1706.03762")
+
+
+def test_only_arxiv_ids_are_accepted():
+    for good in ("1706.03762", "2310.06825v2"):
+        assert arxiv_papers.check_id(good) == good
+    for bad in ("", "1706.03762/../x", "https://evil.test", "hep-th/9901001x"):
+        with pytest.raises(ValueError):
+            arxiv_papers.check_id(bad)
+
+
+def test_a_pdf_is_downloaded_once(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(arxiv_papers, "_fetch", lambda url, limit: calls.append(url) or b"%PDF-1")
+    store = LocalAssetStore(str(tmp_path))
+    assert arxiv_papers.paper_pdf("1706.03762v7", store) == b"%PDF-1"
+    assert arxiv_papers.paper_pdf("1706.03762", store) == b"%PDF-1"
+    assert calls == ["https://arxiv.org/pdf/1706.03762v7"]
+
+
+def test_a_page_that_is_not_a_pdf_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(arxiv_papers, "_fetch", lambda url, limit: b"<html>captcha")
+    with pytest.raises(arxiv_papers.ArxivUnavailableError):
+        arxiv_papers.paper_pdf("1706.03762", LocalAssetStore(str(tmp_path)))
+
+
+def test_papers_added_by_title_are_found_again(monkeypatch):
+    arxiv_papers.resolve.cache_clear()
+    monkeypatch.setattr(arxiv_papers, "_arxiv_search", lambda q: "1706.03762")
+    assert arxiv_papers.resolve("arXiv 2310.06825v2") == "2310.06825"
+    assert arxiv_papers.resolve("Attention is all you need") == "1706.03762"
+
+
+def test_the_index_keeps_a_papers_arxiv_id():
+    from datetime import UTC, datetime
+
+    from backend import vector_store
+
+    chunk = Document(page_content="text", metadata={"arxiv_id": "1706.03762", "page": 0})
+    (point,) = vector_store._points(
+        [chunk], [[0.0]], "user", "doc:1", "Attention", "pdf", datetime.now(UTC)
+    )
+    assert point.payload["arxiv_id"] == "1706.03762"

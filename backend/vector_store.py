@@ -366,6 +366,8 @@ def _points(
             "parent_id": document.metadata.get("parent_id"),
             "parent_content": document.metadata.get("parent_content"),
             "source_url": source_url,
+            # Lets an answer's source show the paper's ArXiv page and PDF.
+            "arxiv_id": document.metadata.get("arxiv_id"),
             "expires_at": expires_at.isoformat(),
             SCANNED_AT_UPLOAD_KEY: is_prescanned(document),
         }
