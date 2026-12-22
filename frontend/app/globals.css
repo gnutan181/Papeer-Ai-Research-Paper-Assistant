@@ -411,3 +411,4 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 @media (max-width: 800px) {
   .source-panel { width: 100vw; }
 }
+.pending-note { margin: 0 0 0.25rem; font-size: 0.85rem; }

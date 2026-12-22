@@ -64,6 +64,12 @@ export function Workspace({ config, email, onSignOut }: Props) {
     conversation.current = null;
   }
 
+  // Documents that questions cannot search yet: the first version is still
+  // being processed. (A replaced document keeps its old version meanwhile.)
+  const pending = (documents ?? []).filter(
+    (document) => isBusy(document) && document.searchable_version === null,
+  );
+
   const closeSources = useCallback(() => setShown(null), []);
 
   async function send(prompt: string) {
@@ -163,6 +169,14 @@ export function Workspace({ config, email, onSignOut }: Props) {
           <div ref={bottom} />
         </div>
 
+        {pending.length > 0 && (
+          <p className="notice notice-info pending-note">
+            {pending.length === 1 ? `${pending[0].title} is` : `${pending.length} documents are`}{" "}
+            still being processed. Answers can use{" "}
+            {pending.length === 1 ? "it" : "them"} and cite{" "}
+            {pending.length === 1 ? "it" : "them"} once the list shows Ready.
+          </p>
+        )}
         <ChatInput
           disabled={thinking}
           audioEnabled={config.enable_audio_input}
