@@ -24,6 +24,18 @@ MAX_FEED_BYTES = 1024 * 1024
 TIMEOUT_SECONDS = 20
 
 
+_URL = re.compile(
+    r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/?$",
+    re.IGNORECASE,
+)
+
+
+def arxiv_id_of(url: str | None) -> str | None:
+    """The bare ArXiv id of an arxiv.org abstract or PDF link, else None."""
+    match = _URL.match((url or "").strip())
+    return match.group(1) if match else None
+
+
 class PaperNotFoundError(Exception):
     """ArXiv has no paper with this id."""
 

@@ -14,6 +14,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
+from backend.arxiv_papers import arxiv_id_of
 from backend.citations.formatter import validate_citations
 from backend.config import load_settings
 from backend.guardrails import (
@@ -62,6 +63,9 @@ class RAGState(MessagesState):
     search_filters: dict
     search_queries: list[str]
     retry_local_retrieval: bool
+    # Set when a general-knowledge question was sent to the user's papers
+    # first: if they do not cover it, it is answered from general knowledge.
+    answer_directly_if_irrelevant: bool
     web_fallback_attempted: bool
     guardrail_message: str | None
     # {document id: title} of the user's ready documents, from PostgreSQL.
@@ -172,6 +176,17 @@ def router_node(state: RAGState) -> dict:
     else:
         papers = "; ".join(list(scope.values())[:20]) or "(none)"
     decision: RouterDecision = router_chain.invoke({"query": query, "papers": papers})
+    has_papers = bool(scope) if scope is not None else papers not in {"(none)", "(unknown)"}
+    if decision.route == "direct_answer" and has_papers:
+        # "What is attention?" reads as general knowledge, but with papers
+        # loaded the user wants it from them, with citations. Look there first;
+        # relevancy_check_node answers from general knowledge when they do not
+        # cover it, without a rewrite or a web search.
+        return {
+            "route": "retrieve",
+            "answer_directly_if_irrelevant": True,
+            "search_queries": [state["query"]],
+        }
     update: dict = {"route": decision.route}
     if decision.route == "retrieve" and decision.search_queries:
         # The router writes the query variants too, saving one LLM call.
@@ -575,7 +590,7 @@ def relevancy_check_node(state: RAGState) -> dict:
         excerpt for doc in docs if (excerpt := _relevancy_excerpt(doc).strip())
     )
     if not doc_snippets:
-        return {"is_relevant": False}
+        return _not_relevant(state)
     prompt = (
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
@@ -586,7 +601,15 @@ def relevancy_check_node(state: RAGState) -> dict:
             {"role": "user", "content": prompt},
         ]
     )
-    return {"is_relevant": decision.is_relevant}
+    if not decision.is_relevant:
+        return _not_relevant(state)
+    return {"is_relevant": True}
+
+
+def _not_relevant(state: RAGState) -> dict:
+    if state.get("answer_directly_if_irrelevant"):
+        return {"is_relevant": False, "route": "direct_answer", "retrieved_docs": []}
+    return {"is_relevant": False}
 
 
 def query_rewrite_node(state: RAGState) -> dict:
@@ -736,20 +759,10 @@ def verify_claim_node(state: RAGState) -> dict:
 MAX_SOURCE_EXCERPT_CHARS = 1500
 # New-style ArXiv ids (2007 onwards), with an optional version.
 _ARXIV_ID = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$")
-_ARXIV_URL = re.compile(
-    r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/?$",
-    re.IGNORECASE,
-)
 
 
 def _web_link(value) -> str | None:
     return value if isinstance(value, str) and value.startswith(("https://", "http://")) else None
-
-
-def arxiv_id_of(url: str | None) -> str | None:
-    """The bare ArXiv id of an arxiv.org abstract or PDF link, else None."""
-    match = _ARXIV_URL.match(url or "")
-    return match.group(1) if match else None
 
 
 def _excerpt(text: str) -> str:
@@ -940,7 +953,7 @@ def agent_routing(state: RAGState) -> str:
 def after_relevancy_routing(state: RAGState) -> str:
     if state.get("guardrail_message"):
         return "generate_answer"
-    if state.get("is_relevant", False):
+    if state.get("is_relevant", False) or state.get("route") == "direct_answer":
         return "generate_answer"
     if state.get("rewrite_count", 0) < 1:
         return "query_rewrite"

@@ -198,3 +198,74 @@ def test_the_index_keeps_a_papers_arxiv_id():
         [chunk], [[0.0]], "user", "doc:1", "Attention", "pdf", datetime.now(UTC)
     )
     assert point.payload["arxiv_id"] == "1706.03762"
+
+
+# ── General questions about a loaded paper ────────────────────────────────────
+
+
+def _graph_with(monkeypatch, *, relevant, papers="Attention Is All You Need"):
+    from backend.models import RelevancyDecision, RouterDecision
+
+    calls = []
+
+    class Recorder:
+        def __init__(self, name, result):
+            self.name, self.result = name, result
+
+        def invoke(self, *_a):
+            calls.append(self.name)
+            return self.result
+
+    monkeypatch.setattr(rag_graph, "router_chain", Recorder("router", RouterDecision(route="direct_answer")))
+    monkeypatch.setattr(
+        rag_graph, "relevancy_llm", Recorder("relevancy", RelevancyDecision(is_relevant=relevant, reason=""))
+    )
+    monkeypatch.setattr(rag_graph, "llm", Recorder("answer", AIMessage(content="It weighs tokens [S1].")))
+    monkeypatch.setattr(rag_graph, "_loaded_paper_titles", lambda _s: papers)
+
+    def no_rewrite(*_a):
+        raise AssertionError("no rewrite or web search for a general question")
+
+    monkeypatch.setattr(rag_graph, "rewrite_llm", SimpleNamespace(invoke=no_rewrite))
+    monkeypatch.setattr(rag_graph, "TavilyClient", no_rewrite)
+    searched = []
+
+    def retrieve(queries, **_kw):
+        searched.extend(queries)
+        return [_paper()]
+
+    monkeypatch.setattr(rag_graph, "retrieve_uploaded_evidence", retrieve)
+    question = "What is attention?"
+    result = rag_graph.build_graph().invoke(
+        {
+            "messages": [rag_graph.HumanMessage(content=question)],
+            "session_id": "s",
+            "query": question,
+            "retrieved_docs": [],
+            "retrieval_attempts": 0,
+            "rewrite_count": 0,
+            "search_filters": {},
+            "search_queries": [],
+            "web_fallback_attempted": False,
+        }
+    )
+    return result, calls, searched
+
+
+def test_a_general_question_is_answered_from_the_loaded_paper(monkeypatch):
+    result, calls, searched = _graph_with(monkeypatch, relevant=True)
+    assert searched == ["What is attention?"]
+    assert calls == ["router", "relevancy", "answer"]
+    assert [source["id"] for source in result["sources"]] == ["S1"]
+
+
+def test_it_falls_back_to_general_knowledge_when_the_paper_does_not_cover_it(monkeypatch):
+    result, calls, _ = _graph_with(monkeypatch, relevant=False)
+    assert calls == ["router", "relevancy", "answer"]
+    assert result["route"] == "direct_answer" and result["sources"] == []
+    assert result["answer"] == "It weighs tokens [S1]."
+
+
+def test_without_papers_a_general_question_is_answered_directly(monkeypatch):
+    result, calls, searched = _graph_with(monkeypatch, relevant=True, papers="(none)")
+    assert (calls, searched, result["sources"]) == (["router", "answer"], [], [])

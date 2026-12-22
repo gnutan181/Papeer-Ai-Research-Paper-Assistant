@@ -141,6 +141,11 @@ def test_the_router_sees_only_titles_in_scope(monkeypatch, scope, papers):
 
     monkeypatch.setattr(rag_graph, "router_chain", Router())
     rag_graph.router_node(
-        {"messages": [HumanMessage(content="q")], "session_id": "u", "document_scope": scope}
+        {
+            "messages": [HumanMessage(content="q")],
+            "query": "q",
+            "session_id": "u",
+            "document_scope": scope,
+        }
     )
     assert seen["papers"] == papers
