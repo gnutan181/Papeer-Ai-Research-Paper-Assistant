@@ -1,6 +1,7 @@
 "use client";
 
-// The app for a signed-in user: sidebar on the left, chat on the right.
+// The app for a signed-in user: sidebar on the left, chat in the middle, and
+// the sources of an answer on the right once one of them is opened.
 // Normal questions go through the grounded RAG graph (/api/chat).
 // Messages starting with "/btw" go to the quick side channel (/api/btw),
 // which streams its answer and is never added to the grounded history.
@@ -10,6 +11,7 @@ import { api, isBusy, type AppConfig, type ChatMessage, type Document } from "@/
 import { ChatInput } from "./ChatInput";
 import { Message } from "./Message";
 import { Sidebar } from "./Sidebar";
+import { SourcePanel } from "./SourcePanel";
 
 const CHAT_ERROR = "I could not answer that right now. Please try again.";
 
@@ -25,6 +27,8 @@ export function Workspace({ config, email, onSignOut }: Props) {
   const [thinking, setThinking] = useState(false);
   const [streamingIndex, setStreamingIndex] = useState<number | null>(null);
   const [accuracyStt, setAccuracyStt] = useState(false);
+  // The answer whose sources are shown, and the one chosen.
+  const [shown, setShown] = useState<{ message: number; source: string } | null>(null);
   // Groups the questions of one chat in the traces; a cleared chat starts a new one.
   const conversation = useRef<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
@@ -56,8 +60,11 @@ export function Workspace({ config, email, onSignOut }: Props) {
 
   function clearChat() {
     setMessages([]);
+    setShown(null);
     conversation.current = null;
   }
+
+  const closeSources = useCallback(() => setShown(null), []);
 
   async function send(prompt: string) {
     const conversationId = (conversation.current ??= crypto.randomUUID());
@@ -96,7 +103,12 @@ export function Workspace({ config, email, onSignOut }: Props) {
       const result = await api.chat(prompt, history, conversationId);
       setMessages((list) => [
         ...list,
-        { role: "assistant", content: result.answer || "No response generated.", error: result.error },
+        {
+          role: "assistant",
+          content: result.answer || "No response generated.",
+          error: result.error,
+          sources: result.error ? [] : (result.sources ?? []),
+        },
       ]);
     } catch {
       setMessages((list) => [...list, { role: "assistant", content: CHAT_ERROR, error: true }]);
@@ -143,6 +155,8 @@ export function Workspace({ config, email, onSignOut }: Props) {
               message={message}
               error={message.error}
               streaming={index === streamingIndex}
+              activeSource={shown?.message === index ? shown.source : null}
+              onOpenSource={(source) => setShown({ message: index, source })}
             />
           ))}
           {thinking && streamingIndex === null && <p className="caption thinking">Thinking…</p>}
@@ -157,6 +171,14 @@ export function Workspace({ config, email, onSignOut }: Props) {
           onSend={send}
         />
       </main>
+      {shown && (messages[shown.message]?.sources?.length ?? 0) > 0 && (
+        <SourcePanel
+          sources={messages[shown.message].sources ?? []}
+          activeId={shown.source}
+          onSelect={(source) => setShown({ ...shown, source })}
+          onClose={closeSources}
+        />
+      )}
     </div>
   );
 }

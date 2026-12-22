@@ -4,7 +4,50 @@
 export type Level = "success" | "info" | "warning" | "error";
 export type Notice = { level: Level; text: string };
 export type Role = "user" | "assistant";
-export type ChatMessage = { role: Role; content: string; sideNote?: boolean };
+export type ChatMessage = {
+  role: Role;
+  content: string;
+  sideNote?: boolean;
+  /** Where a grounded answer came from: one entry per [S1], [S2], ... */
+  sources?: Source[];
+};
+
+/** One numbered source of an answer, as the API returns it. */
+export type Source = {
+  id: string;
+  label: string;
+  title: string;
+  page: number | null;
+  /** "pdf", "txt", "md", "web" as indexed; the document says upload or ArXiv. */
+  source_type: string | null;
+  url: string | null;
+  /** "<document id>:<version>" of one of the user's documents. */
+  document_id: string | null;
+  arxiv_id: string | null;
+  excerpt: string;
+};
+
+/** What the API knows about the document behind a source. */
+export type SourceDocument = {
+  document_id: string;
+  version: number;
+  title: string;
+  source_type: "upload" | "url" | "arxiv";
+  media_type: string | null;
+  file_url: string | null;
+  web_url: string | null;
+  arxiv_id: string | null;
+};
+
+export type ArxivPaper = {
+  arxiv_id: string;
+  title: string;
+  authors: string[];
+  summary: string;
+  published: string | null;
+  abs_url: string;
+  pdf_url: string;
+};
 
 export type AppConfig = {
   supabase_url: string;
@@ -175,7 +218,7 @@ export const api = {
   deleteDocuments: () => request<{ deleted: number }>("/api/documents", { method: "DELETE" }),
 
   chat: (message: string, history: ChatMessage[], conversationId: string) =>
-    postJson<{ answer: string; error: boolean }>("/api/chat", {
+    postJson<{ answer: string; error: boolean; sources?: Source[] }>("/api/chat", {
       message,
       // Side-channel (/btw) exchanges never enter the grounded conversation.
       history: history
@@ -183,6 +226,40 @@ export const api = {
         .map(({ role, content }) => ({ role, content })),
       conversation_id: conversationId,
     }),
+
+  /** The document behind a source; its id is "<document id>:<version>". */
+  sourceDocument(documentId: string): Promise<SourceDocument> {
+    const split = documentId.lastIndexOf(":");
+    const id = documentId.slice(0, split);
+    const version = documentId.slice(split + 1);
+    if (split < 1 || !/^\d+$/.test(version)) {
+      return Promise.reject(new Error("This source has no document to show."));
+    }
+    return request<SourceDocument>(
+      `/api/documents/${encodeURIComponent(id)}/versions/${version}/source`,
+    );
+  },
+
+  arxivPaper: (arxivId: string) =>
+    request<ArxivPaper>(`/api/arxiv/${encodeURIComponent(arxivId)}`),
+
+  /** A file the API serves for the signed-in user (an upload or ArXiv PDF).
+   *  Fetched with the access token, so it can be shown from a blob: URL. */
+  async file(path: string): Promise<Blob> {
+    if (!path.startsWith("/api/")) throw new Error("This file cannot be shown.");
+    const response = await send(path);
+    if (!response.ok) {
+      let detail = "The original could not be loaded. Please try again.";
+      try {
+        const body = await response.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {
+        // Keep the generic message.
+      }
+      throw new Error(detail);
+    }
+    return response.blob();
+  },
 
   /** Streams the /btw answer, calling onText with the text received so far. */
   async btw(

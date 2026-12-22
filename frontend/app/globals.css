@@ -276,3 +276,138 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
   .layout { flex-direction: column; }
   .sidebar { width: 100%; height: auto; position: static; }
 }
+
+/* Citations and the sources of an answer */
+.citation {
+  display: inline-block;
+  margin: 0 0.1rem;
+  padding: 0 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75em;
+  line-height: 1.5;
+  vertical-align: 0.15em;
+  cursor: pointer;
+}
+.citation:hover, .citation.active { border-color: var(--accent); color: var(--accent); }
+.source-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.25rem 0 0.75rem; }
+.source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  padding: 0.2rem 0.6rem 0.2rem 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.source-chip:hover, .source-chip.active { border-color: var(--accent); }
+.source-chip.active { background: #fff5f5; }
+.source-chip-id {
+  flex-shrink: 0;
+  padding: 0 0.4rem;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.source-chip-label { min-width: 0; max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.source-panel {
+  width: 440px;
+  flex-shrink: 0;
+  height: 100vh;
+  position: sticky;
+  top: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+  padding: 1.25rem 1.25rem 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.source-panel-header { display: flex; justify-content: space-between; align-items: center; }
+.source-panel-header h2 { margin: 0; font-size: 1.25rem; }
+.source-tabs { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.source-tab {
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.source-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.source-body { display: flex; flex-direction: column; gap: 0.5rem; }
+.source-body h3 { margin: 0; font-size: 1.05rem; line-height: 1.35; }
+.source-body h4 { margin: 0.5rem 0 0; font-size: 0.9rem; }
+.source-kind { text-transform: none; }
+.paper-meta { display: flex; flex-direction: column; gap: 0.25rem; }
+.paper-abstract {
+  margin: 0.25rem 0 0;
+  font-size: 0.9rem;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.paper-abstract.open { display: block; }
+.link-button { padding: 0; border: none; background: none; color: var(--accent); font: inherit; font-size: 0.85rem; cursor: pointer; align-self: flex-start; }
+.link-button:hover { text-decoration: underline; }
+.source-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.source-actions a.button { text-decoration: none; display: inline-block; font-size: 0.9rem; padding: 0.3rem 0.75rem; }
+.source-excerpt {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--accent);
+  background: var(--panel);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  white-space: pre-wrap;
+  font-size: 0.88rem;
+  max-height: 14rem;
+  overflow-y: auto;
+}
+.source-preview {
+  width: 100%;
+  height: 70vh;
+  min-height: 420px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.source-text {
+  margin: 0;
+  padding: 0.75rem;
+  max-height: 60vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-size: 0.82rem;
+  background: #f6f8fa;
+  border-radius: var(--radius);
+}
+
+/* On narrower screens the panel slides over the chat instead. */
+@media (max-width: 1200px) {
+  .source-panel {
+    position: fixed;
+    right: 0;
+    top: 0;
+    z-index: 20;
+    max-width: 100vw;
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.12);
+  }
+}
+@media (max-width: 800px) {
+  .source-panel { width: 100vw; }
+}
