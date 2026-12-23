@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import { api, canRetry, isBusy, type Document, type Job, type Stage } from "@/lib/api";
+import { FileIcon } from "./Icons";
 import { Notices } from "./Notices";
 
 const STAGES: Record<Stage, string> = {
@@ -63,8 +64,11 @@ export function DocumentList({ documents, onChanged }: Props) {
     <>
       <ul className="doc-list">
         {documents.map((doc) => (
-          <li key={doc.document_id}>
+          <li key={doc.document_id} className="doc-item">
             <div className="doc-row">
+              <span className="doc-icon" aria-hidden>
+                <FileIcon size={15} />
+              </span>
               <span className="doc-title" title={doc.title}>
                 {doc.title}
               </span>

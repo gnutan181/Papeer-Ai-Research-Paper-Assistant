@@ -66,13 +66,18 @@ export default function Home() {
 
   if (failure) {
     return (
-      <main className="main">
+      <main className="loading-screen">
         <Notices items={[{ level: "error", text: failure }]} />
       </main>
     );
   }
   if (!config || !supabase || user === undefined) {
-    return <main className="main loading">Loading…</main>;
+    return (
+      <main className="loading-screen" aria-busy="true">
+        <span className="spinner" aria-hidden />
+        <span className="caption">Loading Papeer…</span>
+      </main>
+    );
   }
   if (!user) return <SignIn supabase={supabase} config={config} message={message} />;
   if (newPassword) {

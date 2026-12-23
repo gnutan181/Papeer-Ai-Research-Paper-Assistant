@@ -9,14 +9,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, isBusy, type AppConfig, type ChatMessage, type Document } from "@/lib/api";
 import { ChatInput } from "./ChatInput";
+import { CloseIcon, FileIcon, GlobeIcon, Logo, LogoutIcon, MenuIcon, QuoteIcon, SparkIcon } from "./Icons";
 import { Message } from "./Message";
 import { Sidebar } from "./Sidebar";
 import { SourcePanel } from "./SourcePanel";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 const CHAT_ERROR = "I could not answer that right now. Please try again.";
 
 // How often the document list is refreshed while a worker is busy.
 const POLL_MS = 3000;
+
+// Starting points shown before the first question; each one is sent as it is.
+const SUGGESTIONS = [
+  { icon: FileIcon, title: "Summarize my papers", prompt: "Summarize the key contributions of my uploaded papers." },
+  { icon: SparkIcon, title: "Explain a method", prompt: "Explain the main method of my papers step by step." },
+  { icon: QuoteIcon, title: "Verify a claim", prompt: "Verify this claim against current literature: " },
+  { icon: GlobeIcon, title: "Quick side question", prompt: "/btw What is the latest version of PyTorch?" },
+];
 
 type Shown = ChatMessage & { error?: boolean };
 type Props = { config: AppConfig; email: string; onSignOut: () => void };
@@ -29,6 +39,9 @@ export function Workspace({ config, email, onSignOut }: Props) {
   const [accuracyStt, setAccuracyStt] = useState(false);
   // The answer whose sources are shown, and the one chosen.
   const [shown, setShown] = useState<{ message: number; source: string } | null>(null);
+  // The sidebar is a drawer on small screens.
+  const [navOpen, setNavOpen] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
   // Groups the questions of one chat in the traces; a cleared chat starts a new one.
   const conversation = useRef<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
@@ -57,6 +70,13 @@ export function Workspace({ config, email, onSignOut }: Props) {
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, thinking]);
+
+  useEffect(() => {
+    if (!navOpen) return;
+    const close = (event: KeyboardEvent) => event.key === "Escape" && setNavOpen(false);
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [navOpen]);
 
   function clearChat() {
     setMessages([]);
@@ -123,14 +143,21 @@ export function Workspace({ config, email, onSignOut }: Props) {
     }
   }
 
+  const initial = email.trim().charAt(0).toUpperCase() || "?";
+
   return (
-    <div className="layout">
+    <div className={`layout ${navOpen ? "nav-open" : ""}`}>
+      <div className="nav-backdrop" onClick={() => setNavOpen(false)} aria-hidden />
       <Sidebar
         config={config}
         documents={documents}
         accuracyStt={accuracyStt}
         onAccuracyChange={setAccuracyStt}
-        onClearChat={clearChat}
+        onClose={() => setNavOpen(false)}
+        onClearChat={() => {
+          clearChat();
+          setNavOpen(false);
+        }}
         onDocumentsChanged={refreshDocuments}
         onDocumentsDeleted={() => {
           clearChat();
@@ -138,52 +165,107 @@ export function Workspace({ config, email, onSignOut }: Props) {
         }}
       />
       <main className="main">
-        <div className="account">
-          <span className="caption">{email}</span>
-          <button className="button secondary" onClick={onSignOut}>
-            Sign out
+        <header className="topbar">
+          <button
+            type="button"
+            className="icon-button nav-toggle"
+            aria-label={navOpen ? "Close the menu" : "Open the menu"}
+            aria-expanded={navOpen}
+            onClick={() => setNavOpen(!navOpen)}
+          >
+            {navOpen ? <CloseIcon /> : <MenuIcon />}
           </button>
-        </div>
-        <h1>📚 Papeer — Research Paper Assistant</h1>
-        <p>
-          Ask questions about your uploaded papers, verify claims against current literature, or
-          search the web.
-        </p>
-        <p className="caption">
-          Chat history is kept only for this browser session and is not retained after a restart.
-        </p>
-        <hr />
+          <div className="brand">
+            <Logo size={30} />
+            <span className="brand-name">Papeer</span>
+          </div>
+          <div className="topbar-actions">
+            <ThemeSwitcher />
+            <div className="account" title={email}>
+              <span className="account-avatar" aria-hidden>
+                {initial}
+              </span>
+              <span className="account-email">{email}</span>
+              <button type="button" className="icon-button" onClick={onSignOut} aria-label="Sign out" title="Sign out">
+                <LogoutIcon />
+              </button>
+            </div>
+          </div>
+        </header>
 
-        <div className="messages">
-          {messages.map((message, index) => (
-            <Message
-              key={index}
-              message={message}
-              error={message.error}
-              streaming={index === streamingIndex}
-              activeSource={shown?.message === index ? shown.source : null}
-              onOpenSource={(source) => setShown({ message: index, source })}
-            />
-          ))}
-          {thinking && streamingIndex === null && <p className="caption thinking">Thinking…</p>}
-          <div ref={bottom} />
+        <div className="chat">
+          {messages.length === 0 ? (
+            <section className="welcome">
+              <Logo size={56} />
+              <h1>Research Paper Assistant</h1>
+              <p className="welcome-lead">
+                Ask questions about your uploaded papers, verify claims against current literature, or
+                search the web.
+              </p>
+              <div className="suggestions">
+                {SUGGESTIONS.map(({ icon: Icon, title, prompt }) => (
+                  <button
+                    key={title}
+                    type="button"
+                    className="suggestion"
+                    disabled={thinking}
+                    onClick={() => (prompt.endsWith(": ") ? setDraft(prompt) : void send(prompt))}
+                  >
+                    <span className="suggestion-icon">
+                      <Icon size={18} />
+                    </span>
+                    <span className="suggestion-title">{title}</span>
+                    <span className="suggestion-text">{prompt}</span>
+                  </button>
+                ))}
+              </div>
+              <p className="caption">
+                Chat history is kept only for this browser session and is not retained after a restart.
+              </p>
+            </section>
+          ) : (
+            <div className="messages">
+              {messages.map((message, index) => (
+                <Message
+                  key={index}
+                  message={message}
+                  error={message.error}
+                  streaming={index === streamingIndex}
+                  activeSource={shown?.message === index ? shown.source : null}
+                  onOpenSource={(source) => setShown({ message: index, source })}
+                />
+              ))}
+              {thinking && streamingIndex === null && (
+                <div className="thinking" role="status" aria-label="Thinking">
+                  <span />
+                  <span />
+                  <span />
+                </div>
+              )}
+              <div ref={bottom} />
+            </div>
+          )}
         </div>
 
-        {pending.length > 0 && (
-          <p className="notice notice-info pending-note">
-            {pending.length === 1 ? `${pending[0].title} is` : `${pending.length} documents are`}{" "}
-            still being processed. Answers can use{" "}
-            {pending.length === 1 ? "it" : "them"} and cite{" "}
-            {pending.length === 1 ? "it" : "them"} once the list shows Ready.
-          </p>
-        )}
-        <ChatInput
-          disabled={thinking}
-          audioEnabled={config.enable_audio_input}
-          maxAudioMb={config.max_audio_size_mb}
-          accuracyStt={accuracyStt}
-          onSend={send}
-        />
+        <div className="composer-dock">
+          {pending.length > 0 && (
+            <p className="notice notice-info pending-note">
+              {pending.length === 1 ? `${pending[0].title} is` : `${pending.length} documents are`}{" "}
+              still being processed. Answers can use{" "}
+              {pending.length === 1 ? "it" : "them"} and cite{" "}
+              {pending.length === 1 ? "it" : "them"} once the list shows Ready.
+            </p>
+          )}
+          <ChatInput
+            disabled={thinking}
+            audioEnabled={config.enable_audio_input}
+            maxAudioMb={config.max_audio_size_mb}
+            accuracyStt={accuracyStt}
+            draft={draft}
+            onDraftTaken={() => setDraft(null)}
+            onSend={send}
+          />
+        </div>
       </main>
       {shown && (messages[shown.message]?.sources?.length ?? 0) > 0 && (
         <SourcePanel

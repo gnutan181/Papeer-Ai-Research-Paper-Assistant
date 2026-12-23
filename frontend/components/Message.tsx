@@ -6,6 +6,7 @@ import type { ComponentProps } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage, Source } from "@/lib/api";
+import { SparkIcon } from "./Icons";
 
 type Props = {
   message: ChatMessage;
@@ -83,10 +84,14 @@ export function Message({
   }
 
   return (
-    <div className={`message ${isUser ? "message-user" : "message-assistant"}`}>
-      <div className="avatar" aria-hidden>
-        {isUser ? "🧑" : "🤖"}
-      </div>
+    <div
+      className={`message ${isUser ? "message-user" : "message-assistant"} ${message.sideNote ? "side-note" : ""}`}
+    >
+      {!isUser && (
+        <div className="avatar" aria-hidden>
+          <SparkIcon size={16} />
+        </div>
+      )}
       <div className={`bubble ${error ? "notice notice-error" : ""}`}>
         <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: Link }}>
           {text + (streaming ? " ▌" : "")}

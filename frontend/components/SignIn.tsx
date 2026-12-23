@@ -11,7 +11,9 @@ import {
   type Provider,
   type SignInOptions,
 } from "@/lib/supabase";
+import { CheckIcon, Logo } from "./Icons";
 import { Notices } from "./Notices";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 type Mode = "signIn" | "signUp" | "forgot";
 
@@ -93,9 +95,36 @@ export function SignIn({ supabase, config, message }: Props) {
 
   return (
     <main className="auth-page">
+      <section className="auth-hero" aria-hidden>
+        <div className="auth-hero-inner">
+          <Logo size={48} />
+          <h2>Read less. Understand more.</h2>
+          <p>Ask questions about your research papers and get answers with citations to the exact page.</p>
+          <ul>
+            <li>
+              <CheckIcon size={16} /> Upload PDFs, web pages and ArXiv papers
+            </li>
+            <li>
+              <CheckIcon size={16} /> Every answer cites its sources
+            </li>
+            <li>
+              <CheckIcon size={16} /> Verify claims against current literature
+            </li>
+          </ul>
+        </div>
+      </section>
+      <section className="auth-side">
+        <div className="auth-toolbar">
+          <ThemeSwitcher />
+        </div>
       <div className="auth-card">
-        <h1>📚 Papeer</h1>
-        <p className="caption">Research Paper Assistant</p>
+        <div className="auth-brand">
+          <Logo size={40} />
+          <div>
+            <h1>Papeer</h1>
+            <p className="caption">Research Paper Assistant</p>
+          </div>
+        </div>
         <h2>{TEXT[mode].title}</h2>
 
         {mode !== "forgot" && options.providers.length > 0 && (
@@ -104,7 +133,7 @@ export function SignIn({ supabase, config, message }: Props) {
               <button
                 key={provider}
                 type="button"
-                className="button secondary"
+                className="button block"
                 disabled={busy}
                 onClick={() =>
                   void attempt(async () => {
@@ -152,7 +181,7 @@ export function SignIn({ supabase, config, message }: Props) {
             </label>
           )}
           {notice && <Notices items={[notice]} />}
-          <button className="button" type="submit" disabled={busy}>
+          <button className="button primary block" type="submit" disabled={busy}>
             {busy ? "Please wait…" : TEXT[mode].button}
           </button>
         </form>
@@ -176,6 +205,7 @@ export function SignIn({ supabase, config, message }: Props) {
           )}
         </div>
       </div>
+      </section>
     </main>
   );
 }

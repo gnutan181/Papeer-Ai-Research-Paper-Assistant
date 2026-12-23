@@ -4,25 +4,59 @@
 // the server and shown for review (Send transcript / Cancel recording) before
 // anything is sent.
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type Notice } from "@/lib/api";
+import { MicIcon, SendIcon, StopIcon } from "./Icons";
 import { Notices } from "./Notices";
+
+const MAX_INPUT_PX = 200;
 
 type Props = {
   disabled: boolean;
   audioEnabled: boolean;
   maxAudioMb: number;
   accuracyStt: boolean;
+  /** Text to put in the box for the user to finish (from a suggestion). */
+  draft?: string | null;
+  onDraftTaken?: () => void;
   onSend: (text: string) => void;
 };
 
-export function ChatInput({ disabled, audioEnabled, maxAudioMb, accuracyStt, onSend }: Props) {
+export function ChatInput({
+  disabled,
+  audioEnabled,
+  maxAudioMb,
+  accuracyStt,
+  draft = null,
+  onDraftTaken,
+  onSend,
+}: Props) {
   const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [transcript, setTranscript] = useState<string | null>(null);
   const [notices, setNotices] = useState<Notice[]>([]);
   const recorder = useRef<MediaRecorder | null>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (draft === null) return;
+    setText(draft);
+    onDraftTaken?.();
+    const field = box.current;
+    if (field) {
+      field.focus();
+      field.setSelectionRange(draft.length, draft.length);
+    }
+  }, [draft, onDraftTaken]);
+
+  // The box grows with its text, up to a limit.
+  useEffect(() => {
+    const field = box.current;
+    if (!field) return;
+    field.style.height = "auto";
+    field.style.height = `${Math.min(field.scrollHeight, MAX_INPUT_PX)}px`;
+  }, [text]);
 
   function submit() {
     const value = text.trim();
@@ -76,6 +110,7 @@ export function ChatInput({ disabled, audioEnabled, maxAudioMb, accuracyStt, onS
       <div className="chat-input review">
         <Notices items={[{ level: "info", text: "Review the recording transcript before sending it." }]} />
         <textarea
+          className="transcript"
           rows={3}
           value={transcript}
           onChange={(event) => setTranscript(event.target.value)}
@@ -103,33 +138,50 @@ export function ChatInput({ disabled, audioEnabled, maxAudioMb, accuracyStt, onS
   return (
     <div className="chat-input">
       <Notices items={notices} />
-      <div className="row">
-        <input
-          type="text"
+      <div className={`composer ${recording ? "is-recording" : ""}`}>
+        <textarea
+          ref={box}
+          rows={1}
           value={text}
           disabled={disabled || recording || transcribing}
-          placeholder={transcribing ? "Transcribing…" : "Type or record your question"}
+          placeholder={
+            recording ? "Listening…" : transcribing ? "Transcribing…" : "Ask a question about your papers…"
+          }
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") submit();
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              submit();
+            }
           }}
           aria-label="Ask about your papers, verify a claim, or search the web"
         />
-        {audioEnabled && (
+        <div className="composer-actions">
+          {audioEnabled && (
+            <button
+              type="button"
+              className={`icon-button ${recording ? "recording" : ""}`}
+              disabled={disabled || transcribing}
+              onClick={recording ? stopRecording : startRecording}
+              aria-label={recording ? "Stop recording" : "Record a question"}
+              title={recording ? "Stop recording" : "Record a question"}
+            >
+              {recording ? <StopIcon /> : <MicIcon />}
+            </button>
+          )}
           <button
-            className={`button icon ${recording ? "recording" : ""}`}
-            disabled={disabled || transcribing}
-            onClick={recording ? stopRecording : startRecording}
-            aria-label={recording ? "Stop recording" : "Record a question"}
-            title={recording ? "Stop recording" : "Record a question"}
+            type="button"
+            className="send-button"
+            disabled={disabled || !text.trim()}
+            onClick={submit}
+            aria-label="Send"
+            title="Send (Enter)"
           >
-            {recording ? "⏹" : "🎤"}
+            <SendIcon size={17} />
           </button>
-        )}
-        <button className="button" disabled={disabled || !text.trim()} onClick={submit}>
-          Send
-        </button>
+        </div>
       </div>
+      <p className="composer-hint">Enter to send · Shift + Enter for a new line · Start with /btw for a quick side question</p>
     </div>
   );
 }

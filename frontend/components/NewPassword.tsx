@@ -5,7 +5,9 @@
 import { useState, type FormEvent } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { Notices } from "./Notices";
+import { Logo } from "./Icons";
 import { MIN_PASSWORD } from "./SignIn";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 type Props = { supabase: SupabaseClient; onDone: () => void };
 
@@ -25,9 +27,19 @@ export function NewPassword({ supabase, onDone }: Props) {
   }
 
   return (
-    <main className="auth-page">
+    <main className="auth-page single">
+      <section className="auth-side">
+        <div className="auth-toolbar">
+          <ThemeSwitcher />
+        </div>
       <div className="auth-card">
-        <h1>📚 Papeer</h1>
+        <div className="auth-brand">
+          <Logo size={40} />
+          <div>
+            <h1>Papeer</h1>
+            <p className="caption">Research Paper Assistant</p>
+          </div>
+        </div>
         <h2>Choose a new password</h2>
         <form onSubmit={submit}>
           <label>
@@ -43,11 +55,12 @@ export function NewPassword({ supabase, onDone }: Props) {
             <span className="caption">At least {MIN_PASSWORD} characters</span>
           </label>
           {error && <Notices items={[{ level: "error", text: error }]} />}
-          <button className="button" type="submit" disabled={busy}>
+          <button className="button primary block" type="submit" disabled={busy}>
             {busy ? "Saving…" : "Save password"}
           </button>
         </form>
       </div>
+      </section>
     </main>
   );
 }
