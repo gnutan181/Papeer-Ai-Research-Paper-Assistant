@@ -36,9 +36,13 @@ function label({ status, current_stage, progress }: Job): string {
   }
 }
 
-type Props = { documents: Document[] | null; onChanged: () => void };
+type Props = {
+  documents: Document[] | null;
+  onChanged: () => void;
+  onViewChunks: (document: Document) => void;
+};
 
-export function DocumentList({ documents, onChanged }: Props) {
+export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -86,6 +90,16 @@ export function DocumentList({ documents, onChanged }: Props) {
               </p>
             ))}
             <div className="doc-actions">
+              {doc.searchable_version !== null && (
+                <button
+                  className="button secondary"
+                  aria-label={`Show the chunks of ${doc.title}`}
+                  title="See how this document was split for search, page by page"
+                  onClick={() => onViewChunks(doc)}
+                >
+                  Chunks
+                </button>
+              )}
               {isBusy(doc) && (
                 <button
                   className="button secondary"

@@ -33,7 +33,7 @@ from fastapi.responses import (
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import ProgrammingError
 
-from backend import arxiv_papers, providers, services
+from backend import arxiv_papers, providers, services, vector_store
 from backend.api_http import RequestContext, add_error_handlers
 from backend.audio.transcription import TranscriptionError, transcribe_audio
 from backend.auth import current_admin, current_user
@@ -43,7 +43,7 @@ from backend.config import (
     load_server_settings,
     load_settings,
 )
-from backend.db import Job, SourceType, Stage, Status, get_session_factory
+from backend.db import Job, SourceType, Stage, Status, get_session_factory, index_id
 from backend.ingestion.asset_store import is_missing
 from backend.ingestion.pipeline import make_asset_store
 from backend.ingestion.validators import (
@@ -439,6 +439,40 @@ def list_documents(user: User) -> list[DocumentOut]:
 @app.get("/api/documents/{document_id}/status")
 def document_status(document_id: uuid.UUID, user: User) -> DocumentOut:
     return DocumentOut.of(get_store().get_document(user, document_id))
+
+
+class ChunkOut(BaseModel):
+    index: int | None
+    page: int | None  # 1-based; none for web pages and text files
+    text: str
+
+
+class ChunksOut(BaseModel):
+    document_id: uuid.UUID
+    version: int
+    title: str
+    chunks: list[ChunkOut]
+
+
+@app.get("/api/documents/{document_id}/chunks")
+def document_chunks(document_id: uuid.UUID, user: User) -> ChunksOut:
+    """The pieces the document was split into for search, with their pages:
+    exactly what questions search, for the version questions use."""
+    document = get_store().get_document(user, document_id).document
+    version = document.active_version
+    if version is None:
+        raise HTTPException(409, "This document is not ready yet.")
+    try:
+        chunks = vector_store.list_chunks(str(user), index_id(document.id, version))
+    except Exception as exc:  # noqa: BLE001 - Qdrant errors vary by transport
+        logger.warning("Chunk listing failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "The chunks could not be loaded. Please try again.") from None
+    return ChunksOut(
+        document_id=document.id,
+        version=version,
+        title=document.title,
+        chunks=[ChunkOut(**chunk) for chunk in chunks],
+    )
 
 
 def _delete(user: uuid.UUID, document_id: uuid.UUID | None) -> dict:

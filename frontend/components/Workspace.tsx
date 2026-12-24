@@ -12,6 +12,7 @@ import { ChatInput } from "./ChatInput";
 import { CloseIcon, FileIcon, GlobeIcon, Logo, LogoutIcon, MenuIcon, QuoteIcon, SparkIcon } from "./Icons";
 import { Message } from "./Message";
 import { Sidebar } from "./Sidebar";
+import { ChunkPanel } from "./ChunkPanel";
 import { SourcePanel } from "./SourcePanel";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
@@ -39,6 +40,8 @@ export function Workspace({ config, email, onSignOut }: Props) {
   const [accuracyStt, setAccuracyStt] = useState(false);
   // The answer whose sources are shown, and the one chosen.
   const [shown, setShown] = useState<{ message: number; source: string } | null>(null);
+  // The document whose chunks are shown; it shares the right panel with sources.
+  const [chunksOf, setChunksOf] = useState<{ id: string; title: string } | null>(null);
   // The sidebar is a drawer on small screens.
   const [navOpen, setNavOpen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
@@ -91,6 +94,14 @@ export function Workspace({ config, email, onSignOut }: Props) {
   );
 
   const closeSources = useCallback(() => setShown(null), []);
+  const closeChunks = useCallback(() => setChunksOf(null), []);
+
+  // A deleted document's chunks are gone too.
+  useEffect(() => {
+    if (chunksOf && documents && !documents.some((doc) => doc.document_id === chunksOf.id)) {
+      setChunksOf(null);
+    }
+  }, [documents, chunksOf]);
 
   async function send(prompt: string) {
     const conversationId = (conversation.current ??= crypto.randomUUID());
@@ -159,6 +170,11 @@ export function Workspace({ config, email, onSignOut }: Props) {
           setNavOpen(false);
         }}
         onDocumentsChanged={refreshDocuments}
+        onViewChunks={(doc) => {
+          setShown(null);
+          setChunksOf({ id: doc.document_id, title: doc.title });
+          setNavOpen(false);
+        }}
         onDocumentsDeleted={() => {
           clearChat();
           void refreshDocuments();
@@ -232,7 +248,10 @@ export function Workspace({ config, email, onSignOut }: Props) {
                   error={message.error}
                   streaming={index === streamingIndex}
                   activeSource={shown?.message === index ? shown.source : null}
-                  onOpenSource={(source) => setShown({ message: index, source })}
+                  onOpenSource={(source) => {
+                    setChunksOf(null);
+                    setShown({ message: index, source });
+                  }}
                 />
               ))}
               {thinking && streamingIndex === null && (
@@ -275,6 +294,7 @@ export function Workspace({ config, email, onSignOut }: Props) {
           onClose={closeSources}
         />
       )}
+      {chunksOf && <ChunkPanel documentId={chunksOf.id} title={chunksOf.title} onClose={closeChunks} />}
     </div>
   );
 }

@@ -68,7 +68,7 @@ def test_every_route_needs_a_token(client):
             options = bodies.get(route.path, {}) if method == "POST" else {}
             assert client.request(method, path, **options).status_code == 401, (method, path)
             checked += 1
-    assert checked == 21
+    assert checked == 22
 
 
 def test_an_upload_returns_ids_at_once(client, system, user):
@@ -245,6 +245,21 @@ def test_dead_letters_are_for_administrators(client, system, user, limits):
     system.redis.clear()
     system.settle()
     assert [item.job.status for item in system.store.list(user)] == [Status.COMPLETED]
+
+
+def test_the_chunks_of_a_document_are_shown_to_its_owner_only(client, system, user):
+    added = _upload(client, user, b"alpha beta gamma").json()
+    path = f"/api/documents/{added['document_id']}/chunks"
+    not_ready = client.get(path, headers=_as(user))
+    assert not_ready.status_code == 409
+    system.settle()
+    body = client.get(path, headers=_as(user)).json()
+    assert (body["document_id"], body["version"], body["title"]) == (
+        added["document_id"], 1, "paper",
+    )
+    assert [chunk["index"] for chunk in body["chunks"]] == list(range(len(body["chunks"])))
+    assert "alpha beta gamma" in " ".join(chunk["text"] for chunk in body["chunks"])
+    assert client.get(path, headers=_as(uuid.uuid4())).status_code == 404
 
 
 def test_chat_uses_only_complete_documents(client, system, user, monkeypatch):

@@ -39,6 +39,16 @@ export type SourceDocument = {
   arxiv_id: string | null;
 };
 
+/** One piece a document was split into for search, and where it came from. */
+export type Chunk = { index: number | null; page: number | null; text: string };
+
+export type DocumentChunks = {
+  document_id: string;
+  version: number;
+  title: string;
+  chunks: Chunk[];
+};
+
 export type ArxivPaper = {
   arxiv_id: string;
   title: string;
@@ -180,6 +190,10 @@ export const api = {
   config: () => request<AppConfig>("/api/config"),
 
   documents: () => request<Document[]>("/api/documents"),
+
+  /** The chunks questions search, for the version questions use. */
+  documentChunks: (id: string) =>
+    request<DocumentChunks>(`/api/documents/${encodeURIComponent(id)}/chunks`),
 
   /** Uploads the files one by one. A worker then processes them, and the
    *  document list shows its progress. */

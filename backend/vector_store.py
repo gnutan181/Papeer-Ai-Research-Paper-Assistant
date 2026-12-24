@@ -330,6 +330,37 @@ def count_chunks(session_id: str, document_id: str) -> int:
     )
 
 
+MAX_LISTED_CHUNKS = 5000
+
+
+def list_chunks(session_id: str, document_id: str) -> list[dict[str, Any]]:
+    """Every stored chunk of one document version, in reading order: what a
+    question can find, and the page each piece came from. Vectors are not read."""
+    chunks: list[dict[str, Any]] = []
+    offset = None
+    while len(chunks) < MAX_LISTED_CHUNKS:
+        points, offset = _get_client().scroll(
+            _collection_name(),
+            scroll_filter=_document_filter(session_id, document_id),
+            limit=256,
+            offset=offset,
+            with_payload=["content", "page_number", "chunk_index"],
+            with_vectors=False,
+        )
+        chunks += [point.payload or {} for point in points]
+        if offset is None:
+            break
+    chunks.sort(key=lambda payload: payload.get("chunk_index") or 0)
+    return [
+        {
+            "index": payload.get("chunk_index"),
+            "page": payload.get("page_number"),
+            "text": str(payload.get("content", "")),
+        }
+        for payload in chunks[:MAX_LISTED_CHUNKS]
+    ]
+
+
 def embed_chunks(docs: list[Document]) -> list[list[float]]:
     return _get_embeddings().embed_documents([_contextual_content(doc) for doc in docs])
 

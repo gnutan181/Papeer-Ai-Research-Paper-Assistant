@@ -18,6 +18,7 @@ type Props = {
   onClose: () => void;
   onClearChat: () => void;
   onDocumentsChanged: () => void;
+  onViewChunks: (document: Document) => void;
   onDocumentsDeleted: () => void;
 };
 
@@ -242,7 +243,11 @@ export function Sidebar(props: Props) {
 
       <section className="card">
         <h3>Your documents</h3>
-        <DocumentList documents={props.documents} onChanged={props.onDocumentsChanged} />
+        <DocumentList
+          documents={props.documents}
+          onChanged={props.onDocumentsChanged}
+          onViewChunks={props.onViewChunks}
+        />
       </section>
 
       <section className="card">
