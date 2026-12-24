@@ -1,12 +1,17 @@
-"""Docling-first PDF extraction with controlled PyMuPDF fallback.
+"""PDF extraction: PyMuPDF for PDFs with a text layer, Docling for scanned ones.
 
-The adapter keeps Docling imports inside the call so text/TXT-only installs and
-unit tests do not download OCR/VLM models at application startup.
+Docling runs layout, table and OCR models on every page: minutes for a paper on
+a CPU. Nearly every research paper already has a text layer, which PyMuPDF
+reads in well under a second, so Docling is kept for PDFs whose pages are
+mostly images. Docling is imported only then, so text-only installs and unit
+tests never load its models.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -83,8 +88,29 @@ def _element(
     )
 
 
+# A PDF counts as scanned when at least this share of its pages has almost no text.
+SCANNED_SHARE = 0.5
+DOCLING_FAILED = "Docling was unavailable or failed; used the controlled text-only PDF fallback."
+
+
+def is_scanned(path: str) -> bool:
+    """Whether most pages are images without a text layer, so need OCR."""
+    import fitz
+
+    with fitz.open(path) as doc:
+        if not doc.page_count:
+            return False
+        sparse = sum(should_use_ocr(page.get_text("text")) for page in doc)
+        return sparse / doc.page_count >= SCANNED_SHARE
+
+
 def _pymupdf_fallback(
-    path: str, document_id: str, session_id: str, filename: str, settings: Settings
+    path: str,
+    document_id: str,
+    session_id: str,
+    filename: str,
+    settings: Settings,
+    warning: str | None = DOCLING_FAILED,
 ) -> tuple[list[DocumentElement], list[str]]:
     import fitz
 
@@ -93,12 +119,8 @@ def _pymupdf_fallback(
         raise ValueError(
             f"PDF has {doc.page_count} pages; the limit is {settings.max_pdf_pages}."
         )
-    elements, warnings = (
-        [],
-        [
-            "Docling was unavailable or failed; used the controlled text-only PDF fallback."
-        ],
-    )
+    elements: list[DocumentElement] = []
+    warnings = [warning] if warning else []
     for index, page in enumerate(doc, start=1):
         text = page.get_text("text").strip()
         method = "pymupdf_fallback"
@@ -122,6 +144,27 @@ def _pymupdf_fallback(
     return elements, warnings
 
 
+@lru_cache(maxsize=2)
+def _converter(enable_ocr: bool) -> Any:
+    """Docling's converter, built once per process: building it loads its models."""
+    # API verified against Docling's PdfPipelineOptions documentation.
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    options = PdfPipelineOptions()
+    options.do_table_structure = True
+    options.do_ocr = enable_ocr
+    if enable_ocr:
+        options.ocr_options = RapidOcrOptions()
+    return DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+    )
+
+
+_converter_lock = threading.Lock()  # one conversion at a time per converter
+
+
 def parse_pdf(
     path: str,
     document_id: str,
@@ -131,24 +174,14 @@ def parse_pdf(
 ) -> tuple[list[DocumentElement], list[str]]:
     """Extract text/table/figure elements. Individual conversion errors are warnings."""
     filename = Path(path).name
+    if not settings.enable_ocr or not is_scanned(path):
+        # A text layer is there: read it directly, one element per page.
+        return _pymupdf_fallback(
+            path, document_id, session_id, filename, settings, warning=None
+        )
     try:
-        # API verified against Docling's PdfPipelineOptions documentation.
-        from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import (
-            PdfPipelineOptions,
-            RapidOcrOptions,
-        )
-        from docling.document_converter import DocumentConverter, PdfFormatOption
-
-        options = PdfPipelineOptions()
-        options.do_table_structure = True
-        options.do_ocr = settings.enable_ocr
-        if settings.enable_ocr:
-            options.ocr_options = RapidOcrOptions()
-        converter = DocumentConverter(
-            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
-        )
-        result = converter.convert(path)
+        with _converter_lock:
+            result = _converter(settings.enable_ocr).convert(path)
         document = result.document
         # Markdown preserves Docling reading order/table representation and is
         # deliberately one bounded page-ish element when granular items differ
