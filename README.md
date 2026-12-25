@@ -223,14 +223,14 @@ for prompt injection before it can be searched.
 | --- | --- |
 | Docling ran layout, table and OCR models on every page | PyMuPDF reads pages that have a text layer; Docling is kept for scans and hard tables |
 | The safety scan called Prompt Guard on Groq, at most 10 requests a minute | Prompt Guard runs on the local machine, with no request limit |
-| Nothing could be asked until the whole document was done | Pages are published 8 at a time, and a paper shows Ready once all its text is searchable |
+| Nothing could be asked until the whole document was done | Pages are published 8 at a time, and since [#2](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/2) a paper shows Ready once all its text is searchable |
 | Each small database query took several round trips to a distant server | Reads and single-statement writes take one ([#2](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/2)) |
 | Models loaded on the first upload, and the next phase could wait 15 s to start | Models load when the worker starts, and the next phase starts at once ([#2](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/2)) |
 | Figures waited for the vision model's rate limit while nothing else ran | Figures are described while text and tables are read ([#4](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/4)) |
 
 Measured from the logs of one upload before and one after #2, each about 15
 pages, on a Windows PC far from the database. These are single runs, not
-averages, and the first three changes above were already in place before #2:
+averages. Changes above without a #2 or #4 were already in place before:
 
 | Time from upload until | Before #2 | After #2 |
 | --- | --- | --- |
