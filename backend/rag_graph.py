@@ -744,6 +744,17 @@ def _excerpt(text: str) -> str:
     return text
 
 
+MAX_SOURCE_BOXES = 30
+
+
+def _is_box(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 4
+        and all(isinstance(v, int | float) and not isinstance(v, bool) for v in value)
+    )
+
+
 def source_entries(docs: list[Document]) -> list[dict]:
     """Where each numbered source came from, for the sources side panel.
 
@@ -763,6 +774,14 @@ def source_entries(docs: list[Document]) -> list[dict]:
         document_id = metadata.get("document_id")
         if not (isinstance(page, int) and not isinstance(page, bool) and page > 0):
             page = None
+        kind = metadata.get("content_type")
+        box = metadata.get("bbox") if _is_box(metadata.get("bbox")) else None
+        boxes = metadata.get("boxes")
+        boxes = (
+            boxes[:MAX_SOURCE_BOXES]
+            if isinstance(boxes, list) and boxes and all(_is_box(b) for b in boxes)
+            else ([box] if box else None)
+        )
         entries.append(
             {
                 "id": f"S{i}",
@@ -773,6 +792,11 @@ def source_entries(docs: list[Document]) -> list[dict]:
                 "url": url,
                 "document_id": str(document_id) if document_id else None,
                 "arxiv_id": arxiv_id,
+                # What was cited: shown highlighted in the PDF beside the answer.
+                "content_type": kind if kind in {"text", "table", "chart", "image"} else None,
+                "box": box if page else None,
+                # The cited chunk's blocks: highlighted in the PDF beside the answer.
+                "boxes": boxes if page else None,
                 "excerpt": _excerpt(str(metadata.get("matched_chunk") or doc.page_content or "")),
             }
         )
@@ -795,6 +819,9 @@ def paper_entries(papers: list[dict]) -> list[dict]:
                 "url": url,
                 "document_id": None,
                 "arxiv_id": arxiv_id_of(url),
+                "content_type": None,
+                "box": None,
+                "boxes": None,
                 "excerpt": _excerpt(str(paper.get("summary") or "")),
             }
         )

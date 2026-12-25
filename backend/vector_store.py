@@ -344,7 +344,10 @@ def list_chunks(session_id: str, document_id: str) -> list[dict[str, Any]]:
             scroll_filter=_document_filter(session_id, document_id),
             limit=256,
             offset=offset,
-            with_payload=["content", "page_number", "chunk_index"],
+            with_payload=[
+                "content", "page_number", "chunk_index", "content_type", "bbox", "boxes",
+                "section_title",
+            ],
             with_vectors=False,
         )
         chunks += [point.payload or {} for point in points]
@@ -359,6 +362,10 @@ def list_chunks(session_id: str, document_id: str) -> list[dict[str, Any]]:
             "index": payload.get("chunk_index"),
             "page": payload.get("page_number"),
             "text": str(payload.get("content", "")),
+            "type": payload.get("content_type") or "text",
+            "box": payload.get("bbox"),
+            "boxes": payload.get("boxes"),
+            "section": payload.get("section_title"),
         }
         for payload in chunks[:MAX_LISTED_CHUNKS]
     ]
@@ -426,6 +433,14 @@ def _points(
             "source_url": source_url,
             # Lets an answer's source show the paper's ArXiv page and PDF.
             "arxiv_id": document.metadata.get("arxiv_id"),
+            # What the chunk is and where it sits on its page, for citations
+            # and for highlighting it in the PDF.
+            "content_type": document.metadata.get("content_type") or "text",
+            "bbox": document.metadata.get("bbox"),
+            "boxes": document.metadata.get("boxes"),  # of its blocks, for highlights
+            "section_title": document.metadata.get("section_title"),
+            "table_number": document.metadata.get("table_number"),
+            "figure_number": document.metadata.get("figure_number"),
             "expires_at": expires_at.isoformat(),
             SCANNED_AT_UPLOAD_KEY: is_prescanned(document),
         }

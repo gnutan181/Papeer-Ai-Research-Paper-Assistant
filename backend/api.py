@@ -23,7 +23,16 @@ from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
@@ -147,6 +156,15 @@ class ProgressOut(BaseModel):
     total: int
 
 
+class PartsOut(BaseModel):
+    """What is ready, and what each page still waits for."""
+
+    pages: int  # pages, or parts of a text without pages
+    text_ready: int  # pages whose text questions can use
+    ready: dict[str, int]  # tables, charts and images stored, by type
+    waiting: dict[str, list[str]]  # page: "text", "scan", "tables", one "figure" each
+
+
 class JobOut(BaseModel):
     job_id: uuid.UUID
     document_id: uuid.UUID
@@ -154,6 +172,7 @@ class JobOut(BaseModel):
     status: Status
     current_stage: Stage | None
     progress: ProgressOut | None
+    parts: PartsOut | None = None
     attempt_count: int
     max_attempts: int
     error_code: str | None
@@ -173,6 +192,7 @@ class JobOut(BaseModel):
             "progress": ProgressOut(done=job.progress_done or 0, total=job.progress_total)
             if counted
             else None,
+            "parts": job.parts or None,
         }
         return cls(**values)
 
@@ -445,6 +465,9 @@ class ChunkOut(BaseModel):
     index: int | None
     page: int | None  # 1-based; none for web pages and text files
     text: str
+    type: str = "text"  # text, table, chart or image
+    box: list[float] | None = None  # [left, top, right, bottom] in PDF points
+    section: str | None = None  # the heading it is under
 
 
 class ChunksOut(BaseModel):
@@ -589,6 +612,73 @@ def document_file(document_id: uuid.UUID, version: int, user: User) -> Response:
     return Response(data, media_type=_preview_type(job.source_ref), headers=_FILE_HEADERS)
 
 
+MAX_BOXES = 30
+
+
+def _boxes(value: str | None) -> list[list[float]]:
+    """ "l,t,r,b;l,t,r,b" in PDF points, as the sources of an answer give them."""
+    if not value:
+        return []
+    try:
+        boxes = [[float(v) for v in part.split(",")] for part in value.split(";") if part]
+    except ValueError:
+        raise HTTPException(422, "boxes must be numbers.") from None
+    if len(boxes) > MAX_BOXES or any(
+        len(box) != 4 or box[2] <= box[0] or box[3] <= box[1] for box in boxes
+    ):
+        raise HTTPException(422, "boxes must be left,top,right,bottom, separated by ;.")
+    return boxes
+
+
+def _passage(page: int | None, boxes: str | None, quote: str | None) -> list:
+    """The one passage an answer used, highlighted, or nothing."""
+    from backend.ingestion.highlight import Mark
+
+    if page is None:
+        return []
+    return [Mark(page, _boxes(boxes), quote=quote, focus=True, note="Passage used in the answer")]
+
+
+def _highlighted(data: bytes, marks: list) -> Response:
+    from backend.ingestion.highlight import highlight
+
+    try:
+        data = highlight(data, marks) if marks else data
+    except Exception as exc:  # noqa: BLE001 - the plain PDF is still worth showing
+        logger.warning("Highlighting failed (%s)", type(exc).__name__)
+    return Response(data, media_type="application/pdf", headers=_FILE_HEADERS)
+
+
+@app.get("/api/documents/{document_id}/versions/{version}/highlighted")
+def document_highlighted(
+    document_id: uuid.UUID,
+    version: int,
+    user: User,
+    page: int | None = Query(None, ge=1, description="with boxes or quote: one passage"),
+    boxes: str | None = Query(None, max_length=2000),
+    quote: str | None = Query(None, max_length=1600),
+) -> Response:
+    """The uploaded PDF with highlights the browser's viewer shows. With a
+    page: the passage an answer used. Without: every chunk questions search,
+    numbered as in the chunk list, coloured by type."""
+    from backend.ingestion.highlight import chunk_marks
+
+    job = get_store().get_version(user, document_id, version).job
+    if not job.file_key or _preview_type(job.source_ref) != "application/pdf":
+        raise HTTPException(404, "This source has no PDF to highlight.")
+    marks = _passage(page, boxes, quote)
+    try:
+        data = make_asset_store(get_settings()).get(job.file_key)
+        if page is None:
+            marks = chunk_marks(vector_store.list_chunks(str(user), index_id(document_id, version)))
+    except Exception as exc:  # noqa: BLE001
+        if is_missing(exc):
+            raise HTTPException(404, "The original file is no longer available.") from None
+        logger.warning("Highlight source read failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "The file could not be read. Please try again.") from None
+    return _highlighted(data, marks)
+
+
 @app.get("/api/arxiv/{arxiv_id}")
 def arxiv_paper(arxiv_id: str, _user: User) -> dict:
     """Title, authors, abstract and links of an ArXiv paper."""
@@ -601,8 +691,14 @@ def arxiv_paper(arxiv_id: str, _user: User) -> dict:
 
 
 @app.get("/api/arxiv/{arxiv_id}/pdf")
-def arxiv_pdf(arxiv_id: str, _user: User) -> Response:
-    """An ArXiv paper's PDF, through this server so it previews in the page."""
+def arxiv_pdf(
+    arxiv_id: str,
+    _user: User,
+    page: int | None = Query(None, ge=1),
+    quote: str | None = Query(None, max_length=1600),
+) -> Response:
+    """An ArXiv paper's PDF, through this server so it previews in the page;
+    with a page and a quote, the passage an answer used is highlighted."""
     try:
         data = arxiv_papers.paper_pdf(
             arxiv_papers.check_id(arxiv_id), make_asset_store(get_settings())
@@ -611,7 +707,7 @@ def arxiv_pdf(arxiv_id: str, _user: User) -> Response:
         raise ValidationError("That is not an ArXiv id.") from None
     except (arxiv_papers.PaperNotFoundError, arxiv_papers.ArxivUnavailableError) as exc:
         raise _arxiv_error(exc) from None
-    return Response(data, media_type="application/pdf", headers=_FILE_HEADERS)
+    return _highlighted(data, _passage(page, None, quote))
 
 
 # ── Administration ────────────────────────────────────────────────────────────

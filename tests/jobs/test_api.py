@@ -68,7 +68,7 @@ def test_every_route_needs_a_token(client):
             options = bodies.get(route.path, {}) if method == "POST" else {}
             assert client.request(method, path, **options).status_code == 401, (method, path)
             checked += 1
-    assert checked == 22
+    assert checked == 23
 
 
 def test_an_upload_returns_ids_at_once(client, system, user):
@@ -259,6 +259,40 @@ def test_the_chunks_of_a_document_are_shown_to_its_owner_only(client, system, us
     )
     assert [chunk["index"] for chunk in body["chunks"]] == list(range(len(body["chunks"])))
     assert "alpha beta gamma" in " ".join(chunk["text"] for chunk in body["chunks"])
+    assert client.get(path, headers=_as(uuid.uuid4())).status_code == 404
+
+
+def test_chunks_and_cited_passages_are_highlighted_in_the_pdf(client, system, user):
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page().insert_text((72, 72), "Self-attention relates the positions of a sequence. " * 3)
+    added = _upload(client, user, pdf.tobytes(), "a.pdf").json()
+    system.settle()
+    path = f"/api/documents/{added['document_id']}/versions/1/highlighted"
+
+    def annotations(response):
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/pdf"
+        assert "no-store" in response.headers["cache-control"]
+        with fitz.open(stream=response.content, filetype="pdf") as marked:
+            return [(a.type[1], a.info["content"]) for a in marked[0].annots()]
+
+    # Every chunk, numbered as in the chunk list.
+    every = annotations(client.get(path, headers=_as(user)))
+    assert ("Square", "Chunk #1 (text)") in every and ("FreeText", "#1") in every
+    # The passage an answer used: by its boxes, or by its words.
+    box = client.get(
+        f"/api/documents/{added['document_id']}/chunks", headers=_as(user)
+    ).json()["chunks"][0]["box"]
+    by_box = {"page": 1, "boxes": ",".join(map(str, box))}
+    assert annotations(client.get(path, params=by_box, headers=_as(user))) == [
+        ("Highlight", "Passage used in the answer")
+    ]
+    by_words = {"page": 1, "quote": "Self-attention relates the positions of a sequence."}
+    assert annotations(client.get(path, params=by_words, headers=_as(user)))[0][0] == "Highlight"
+    for params in ({"page": 1, "boxes": "1,2,3"}, {"page": 1, "boxes": "5,5,1,1"}, {"page": 0}):
+        assert client.get(path, params=params, headers=_as(user)).status_code == 422
     assert client.get(path, headers=_as(uuid.uuid4())).status_code == 404
 
 
