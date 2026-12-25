@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import time
 import uuid
 from datetime import datetime
 from functools import lru_cache
@@ -20,10 +21,12 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    event,
     func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import InvalidatePoolError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from backend.config import load_server_settings
@@ -296,14 +299,15 @@ class JobEvent(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
+CHECK_IDLE_SECONDS = 30  # shorter than any idle time after which Neon hangs up
+
+
 def make_engine(database_url: str) -> Engine:
-    return create_engine(
+    engine = create_engine(
         database_url,
         pool_size=5,
         max_overflow=5,
         pool_timeout=10,
-        # Neon suspends when idle and drops connections: check before each use.
-        pool_pre_ping=True,
         pool_recycle=300,
         connect_args={
             "connect_timeout": 15,  # a suspended Neon database needs a moment
@@ -317,6 +321,29 @@ def make_engine(database_url: str) -> Engine:
             "keepalives_count": 3,
         },
     )
+    _check_idle_connections(engine)
+    return engine
+
+
+def _check_idle_connections(engine: Engine) -> None:
+    """Neon suspends when idle and drops connections, so test one that has not
+    been used for a while. Not before every use, as pool_pre_ping does: that is
+    one more round trip each time, and the database may be a continent away."""
+
+    @event.listens_for(engine, "checkin")
+    def _note(_connection, record) -> None:
+        record.info["used"] = time.monotonic()
+
+    @event.listens_for(engine, "checkout")
+    def _check(connection, record, _proxy) -> None:
+        used = record.info.get("used")
+        if used is None or time.monotonic() - used < CHECK_IDLE_SECONDS:
+            return
+        try:
+            engine.dialect.do_ping(connection)
+        except engine.dialect.loaded_dbapi.Error as exc:
+            # The pool replaces it, and every other connection of its age.
+            raise InvalidatePoolError from exc
 
 
 @lru_cache(maxsize=1)

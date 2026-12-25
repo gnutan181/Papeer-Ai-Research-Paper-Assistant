@@ -51,7 +51,7 @@ DOCUMENT_TTL = timedelta(hours=24)
 # Documents of signed-in users are kept until deleted. A real date, rather than
 # no date, keeps them safe from delete_expired() in either collection.
 NEVER_EXPIRES = datetime(9999, 1, 1, tzinfo=UTC)
-UPSERT_BATCH_SIZE = 10
+UPSERT_BATCH_SIZE = 32  # a page batch in one or two requests
 UPSERT_MAX_ATTEMPTS = 4
 
 _collection_lock = threading.Lock()
