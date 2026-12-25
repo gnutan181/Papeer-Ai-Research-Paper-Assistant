@@ -11,8 +11,8 @@ const STAGES: Record<Stage, string> = {
   DOWNLOADING: "Downloading",
   PARSING: "Reading",
   CHUNKING: "Splitting",
-  EMBEDDING: "Embedding",
-  INDEXING: "Checking and saving",
+  EMBEDDING: "Embedding and checking",
+  INDEXING: "Saving",
   FINALIZING: "Finishing",
 };
 
@@ -20,6 +20,7 @@ function label({ status, current_stage, progress }: Job): string {
   switch (status) {
     case "PROCESSING": {
       const name = current_stage ? STAGES[current_stage] : "Starting";
+      // Pages (or parts of a text without pages), stored and searchable in batches.
       return progress ? `${name} ${progress.done}/${progress.total}` : name;
     }
     case "COMPLETED":
@@ -83,6 +84,12 @@ export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
             {doc.job.error_message && <p className="caption">{doc.job.error_message}</p>}
             {doc.searchable_version !== null && doc.searchable_version !== doc.version && (
               <p className="caption">Questions still use the previous version.</p>
+            )}
+            {isBusy(doc) && doc.searchable_version === doc.version && (
+              <p className="caption">
+                You can ask about it now. Answers use the pages saved so far; the rest is
+                still being added.
+              </p>
             )}
             {doc.warnings.map((warning) => (
               <p key={warning} className="caption">
