@@ -71,7 +71,7 @@ from backend.paper_loader import (
     split_pages,
 )
 from backend.retrieval.multimodal_store import MultimodalStore
-from backend.tracing import in_this_context
+from backend.tracing import in_this_context, trace
 from backend.vision.figure_analyzer import analyze_figure
 
 logger = logging.getLogger(__name__)
@@ -400,7 +400,22 @@ def _describe_figures(
     title = content.title or Path(run.job.source_ref).stem
     chunks: list[Document] = []
     failed = False
-    with run.stage(Stage.DESCRIBING), pymupdf.open(path) as doc:
+    job = run.job
+    with (
+        run.stage(Stage.DESCRIBING),
+        pymupdf.open(path) as doc,
+        # In Langfuse: each figure's model, tokens and cost, under the user.
+        trace(
+            "describe-figures",
+            user_id=str(job.user_id),
+            metadata={
+                "document_id": str(job.document_id),
+                "version": str(job.document_version),
+                "job_id": str(job.id),
+            },
+            input={"figures": [{"page": f["page"], "caption": f.get("caption")} for f in batch]},
+        ) as traced,
+    ):
         with run.provider("storage"):
             indexed = artifacts.load_indexed()
         _report(run, content, indexed)
@@ -425,6 +440,7 @@ def _describe_figures(
                     break
                 continue
             chunks.append(figure_chunk(figure, analysis, title))
+        traced.update(output={"described": len(chunks), "skipped": len(batch) - len(chunks)})
     with run.stage(Stage.CHUNKING):
         _number(chunks, start=_next_index(content))
         warnings = list(content.warnings)
