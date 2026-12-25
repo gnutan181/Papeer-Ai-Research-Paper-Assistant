@@ -294,7 +294,14 @@ export function Workspace({ config, email, onSignOut }: Props) {
           onClose={closeSources}
         />
       )}
-      {chunksOf && <ChunkPanel documentId={chunksOf.id} title={chunksOf.title} onClose={closeChunks} />}
+      {chunksOf && (
+        <ChunkPanel
+          documentId={chunksOf.id}
+          title={chunksOf.title}
+          parts={documents?.find((doc) => doc.document_id === chunksOf.id)?.job.parts ?? null}
+          onClose={closeChunks}
+        />
+      )}
     </div>
   );
 }

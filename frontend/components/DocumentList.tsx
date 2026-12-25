@@ -3,13 +3,14 @@
 // The user's documents, with the state of each background job.
 
 import { useState } from "react";
-import { api, canRetry, isBusy, type Document, type Job, type Stage } from "@/lib/api";
+import { api, canRetry, describeParts, isBusy, type Document, type Job, type Stage } from "@/lib/api";
 import { FileIcon } from "./Icons";
 import { Notices } from "./Notices";
 
 const STAGES: Record<Stage, string> = {
   DOWNLOADING: "Downloading",
   PARSING: "Reading",
+  DESCRIBING: "Describing figures",
   CHUNKING: "Splitting",
   EMBEDDING: "Embedding and checking",
   INDEXING: "Saving",
@@ -84,6 +85,9 @@ export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
             {doc.job.error_message && <p className="caption">{doc.job.error_message}</p>}
             {doc.searchable_version !== null && doc.searchable_version !== doc.version && (
               <p className="caption">Questions still use the previous version.</p>
+            )}
+            {doc.job.parts && doc.job.parts.pages > 0 && (
+              <p className="caption doc-parts">{describeParts(doc.job.parts)}</p>
             )}
             {isBusy(doc) && doc.searchable_version === doc.version && (
               <p className="caption">

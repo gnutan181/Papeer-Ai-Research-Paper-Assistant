@@ -1019,3 +1019,21 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* ── Chunk types and what pages still wait for ─────────────────────────── */
+.chunk-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; margin-bottom: 0.35rem; }
+.chunk-meta .chunk-id { margin-bottom: 0; }
+.chunk-kind {
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning-fg);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.chunk-section { color: var(--muted); font-size: 0.74rem; }
+.chunk-card.chunk-table { border-left-color: var(--warning-fg); }
+.chunk-card.chunk-chart, .chunk-card.chunk-image { border-left-color: var(--accent-2); }
+.chunk-waiting { color: var(--muted); font-weight: 500; letter-spacing: 0; text-transform: none; }
+.chunk-waiting-list { margin: 0.2rem 0 0.6rem; padding-left: 1.1rem; }
+.doc-parts { color: var(--text-2); }
