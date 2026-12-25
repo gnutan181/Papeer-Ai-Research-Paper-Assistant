@@ -228,17 +228,16 @@ for prompt injection before it can be searched.
 | Models loaded on the first upload, and the next phase could wait 15 s to start | Models load when the worker starts, and the next phase starts at once ([#2](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/2)) |
 | Figures waited for the vision model's rate limit while nothing else ran | Figures are described while text and tables are read ([#4](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/4)) |
 
-Measured from the logs of one upload before and one after #2, each about 15
+Measured from the logs of three uploads, one at each step, each about 15
 pages, on a Windows PC far from the database. These are single runs, not
 averages. Changes above without a #2 or #4 were already in place before:
 
-| Time from upload until | Before #2 | After #2 |
-| --- | --- | --- |
-| All text is searchable | about 2 min 20 s | about 1 min 22 s |
-| Figures and tables are finished | 7 min 45 s | 5 min 22 s |
+| Time from upload until | Before #2 | After #2 | After #4 |
+| --- | --- | --- | --- |
+| All text is searchable | about 2 min 20 s | about 1 min 22 s | about 1 min 18 s |
+| Figures and tables are finished | 7 min 45 s | 5 min 22 s | 3 min 0 s |
 
-#4 has only been timed in a test so far, with simulated network delay and a
-stand-in for Groq: figures and tables finished in 133 s instead of 238 s.
+In the last run, the first pages could be searched after about 57 s.
 
 ### Run locally
 
