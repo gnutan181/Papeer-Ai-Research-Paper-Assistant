@@ -184,11 +184,15 @@ class Runner:
                 if phase is Phase.PUBLISH:
                     pipeline.publish(run, settings, self._store.complete)
                 else:
-                    work = WORK[phase]
-                    if not self._store.next_phase(job, work(run, settings)):
+                    following = WORK[phase](run, settings)
+                    if following is Phase.PUBLISH:
+                        # One quick check: not worth a trip through the queue.
+                        pipeline.publish(run, settings, self._store.complete)
+                    elif not self._store.next_phase(job, following):
                         raise JobLostError
-                    # Otherwise the next phase waits for the dispatcher's next look.
-                    providers.wake_dispatcher()
+                    else:
+                        # Otherwise it waits for the dispatcher's next look.
+                        providers.wake_dispatcher()
         except JobLostError:
             # Cancelling, deleting and replacing already planned the cleanup.
             logger.info("Job was cancelled, replaced or taken over")
