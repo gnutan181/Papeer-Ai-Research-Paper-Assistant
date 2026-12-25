@@ -1037,3 +1037,12 @@ hr { border: none; border-top: 1px solid var(--border); margin: 1rem 0; width: 1
 .chunk-waiting { color: var(--muted); font-weight: 500; letter-spacing: 0; text-transform: none; }
 .chunk-waiting-list { margin: 0.2rem 0 0.6rem; padding-left: 1.1rem; }
 .doc-parts { color: var(--text-2); }
+
+/* ── Formulas in answers (KaTeX) ─────────────────────────────────────────── */
+.bubble .katex { font-size: 1.08em; }
+.bubble .katex-display {
+  margin: 0.6rem 0;
+  padding: 0.35rem 0.2rem;
+  overflow-x: auto; /* a long formula scrolls instead of widening the chat */
+  overflow-y: hidden;
+}
