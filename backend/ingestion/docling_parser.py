@@ -205,7 +205,7 @@ class DoclingPages:
 
 
 def ocr_pages(path: str, pages: list[int], directory: str) -> DoclingPages:
-    """Docling (layout, tables and OCR) on these pages only.
+    """Docling (layout, tables, and OCR where there are pictures) on these pages only.
 
     The pages are copied into a small PDF first, so Docling spends nothing on
     the other pages. Tables come with their box on the original page, in PDF
@@ -214,12 +214,17 @@ def ocr_pages(path: str, pages: list[int], directory: str) -> DoclingPages:
 
     subset = Path(directory) / "ocr-pages.pdf"
     with fitz.open(path) as source, fitz.open() as part:
+        # A page of text without pictures has nothing for OCR to find.
+        enable_ocr = any(
+            source[page - 1].get_images() or should_use_ocr(source[page - 1].get_text("text"))
+            for page in pages
+        )
         for page in pages:
             part.insert_pdf(source, from_page=page - 1, to_page=page - 1)
         part.save(subset)
     try:
         with _converter_lock:
-            document = _converter(True).convert(subset).document
+            document = _converter(enable_ocr).convert(subset).document
     finally:
         subset.unlink(missing_ok=True)
     result = DoclingPages()
