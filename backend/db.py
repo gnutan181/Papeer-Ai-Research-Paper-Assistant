@@ -43,6 +43,7 @@ class Status(enum.StrEnum):
 class Stage(enum.StrEnum):
     DOWNLOADING = "DOWNLOADING"
     PARSING = "PARSING"
+    DESCRIBING = "DESCRIBING"  # a vision model reads the charts and images
     CHUNKING = "CHUNKING"
     EMBEDDING = "EMBEDDING"
     INDEXING = "INDEXING"
@@ -52,9 +53,10 @@ class Stage(enum.StrEnum):
 class Phase(enum.StrEnum):
     """Which queue runs the next part of a job."""
 
-    PREPARE = "prepare"  # CPU: download, read the text pages, publish them in batches
-    OCR = "ocr"  # Docling on the image pages, published in batches as they are read
-    PUBLISH = "publish"  # check that every page is stored, finalize
+    PREPARE = "prepare"  # CPU: text pages, then ruled tables, published in batches
+    VISION = "vision"  # a vision model describes the charts and images
+    OCR = "ocr"  # Docling: pages without a text layer, and hard tables
+    PUBLISH = "publish"  # check that everything is stored, finalize
 
 
 class SourceType(enum.StrEnum):
@@ -184,6 +186,8 @@ class Job(Base):
     stage: Mapped[str | None] = mapped_column(String(16))
     progress_done: Mapped[int | None]
     progress_total: Mapped[int | None]
+    # What is ready and what each page still waits for (pipeline.status()).
+    parts: Mapped[dict | None] = mapped_column(JSONB)
     # Attempts: of the job, and of the stage it is in
     attempt_count: Mapped[int] = mapped_column(default=0)
     max_attempts: Mapped[int]

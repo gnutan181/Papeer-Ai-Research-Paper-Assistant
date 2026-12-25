@@ -21,13 +21,16 @@ from backend.ingestion.asset_store import AssetStore, is_missing
 from backend.ingestion.element_schema import DocumentElement
 
 logger = logging.getLogger(__name__)
-FORMAT = "v2"
+FORMAT = "v3"
 NAMES = ("content.json", "vectors.npz", "scan.json", "indexed.json")
 # What indexing and the safety scan read from a chunk.
 METADATA = (
     "title", "page_number", "page", "parent_id", "parent_content",
     "contextual_content", "url", "source", "chunk_index", "arxiv_id",
+    "content_type", "bbox", "boxes", "section_title", "table_number", "figure_number",
 )
+# Work still waiting after the text is published, kept in content.json.
+WAITING = ("ocr_pages", "table_pages", "docling_pages", "figures")
 
 
 class Artifacts:
@@ -47,9 +50,11 @@ class Artifacts:
         warnings: list[str],
         title: str | None,
         source_type: str,
-        ocr_pages: list[int] | None = None,
+        **waiting: list,
     ) -> None:
-        """``ocr_pages``: pages without a text layer that OCR has yet to read."""
+        """``waiting`` (see WAITING): pages without a text layer for OCR, text
+        pages to search for tables, pages whose tables Docling reads, and
+        figures for the vision model."""
         self._save_json(
             "content.json",
             {
@@ -66,9 +71,22 @@ class Artifacts:
                 "warnings": warnings,
                 "title": title,
                 "source_type": source_type,
-                "ocr_pages": ocr_pages or [],
+                **{name: list(waiting.get(name) or []) for name in WAITING},
             },
         )
+
+    def update_content(self, content: Content, **changes: object) -> None:
+        """Save ``content`` with some of its parts replaced."""
+        values = {
+            "chunks": content.chunks,
+            "elements": content.elements,
+            "warnings": content.warnings,
+            "title": content.title,
+            "source_type": content.source_type,
+            **{name: getattr(content, name) for name in WAITING},
+            **changes,
+        }
+        self.save_content(**values)
 
     def load_content(self) -> Content | None:
         data = self._load_json("content.json")
@@ -108,7 +126,8 @@ class Artifacts:
         self._save_json(
             "indexed.json",
             {
-                "pages": sorted(indexed.pages),
+                "done": sorted(indexed.done),
+                "done_elements": sorted(indexed.done_elements),
                 "chunks": indexed.chunks,
                 "elements": indexed.elements,
                 "warnings": indexed.warnings,
@@ -118,7 +137,8 @@ class Artifacts:
     def load_indexed(self) -> Indexed:
         data = self._load_json("indexed.json") or {}
         return Indexed(
-            set(data.get("pages", [])),
+            set(data.get("done", [])),
+            set(data.get("done_elements", [])),
             data.get("chunks", 0),
             data.get("elements", 0),
             data.get("warnings", []),
@@ -173,6 +193,9 @@ class Content:
         self.title: str | None = data["title"]
         self.source_type: str = data["source_type"]
         self.ocr_pages: list[int] = data.get("ocr_pages", [])
+        self.table_pages: list[int] = data.get("table_pages", [])
+        self.docling_pages: list[int] = data.get("docling_pages", [])
+        self.figures: list[dict] = data.get("figures", [])
 
 
 @dataclass
@@ -197,10 +220,11 @@ class Vectors:
 
 @dataclass
 class Indexed:
-    """Pages (or, for text without pages, parts) whose chunks and elements are
-    in Qdrant, and how many of each were stored."""
+    """The chunks (by chunk_index) and elements (by id) that are done: stored
+    in Qdrant, or left out by the safety scan; and how many were stored."""
 
-    pages: set[int] = field(default_factory=set)
+    done: set[int] = field(default_factory=set)
+    done_elements: set[str] = field(default_factory=set)
     chunks: int = 0
     elements: int = 0
     warnings: list[str] = field(default_factory=list)  # for the finished job

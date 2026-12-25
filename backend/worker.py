@@ -1,10 +1,12 @@
 """Celery application: receives messages from Redis and runs jobs.
 
     celery -A backend.worker worker -Q cpu,io -n main@%h   (add --pool=solo on Windows)
-    celery -A backend.worker worker -Q ocr -n ocr@%h       PDFs with image pages
+    celery -A backend.worker worker -Q vision -n vision@%h   charts and images
+    celery -A backend.worker worker -Q ocr -n ocr@%h       scanned pages, hard tables
 
-Keep the ocr queue on a worker of its own: Docling needs about half a minute
-a page, and text uploads should not wait behind it.
+Keep the vision and ocr queues on workers of their own: a vision model takes
+seconds a figure and Docling about half a minute a page, and text uploads
+should not wait behind them.
 
 Messages are sent by backend/dispatcher.py and only name a job. They may be
 lost, late or repeated; backend/jobs/store.py decides what is still to do.
@@ -130,7 +132,7 @@ def erase(document_id: str, correlation_id: str) -> None:
         logger.info("Document erased")
 
 
-QUEUES = {Phase.PREPARE: "cpu", Phase.OCR: "ocr", Phase.PUBLISH: "io"}
+QUEUES = {Phase.PREPARE: "cpu", Phase.VISION: "vision", Phase.OCR: "ocr", Phase.PUBLISH: "io"}
 
 
 def publish(message: Message) -> None:

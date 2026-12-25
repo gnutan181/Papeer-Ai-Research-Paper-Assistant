@@ -1,6 +1,6 @@
 """Run everything for local development: uv run main.py
 
-Starts the API, the Celery workers (main and ocr), the dispatcher and the web UI,
+Starts the API, the Celery workers (main, vision and ocr), the dispatcher and the web UI,
 after applying database migrations. Ctrl+C stops them all. If one exits, the
 others are stopped too.
 """
@@ -153,12 +153,13 @@ def main() -> int:
         processes.append(api)
         # One job at a time per worker: embedding already uses every CPU core.
         # Celery's default pool does not work on Windows and is unsafe with
-        # PyTorch on macOS. Image pages (Docling OCR) get a worker of their own,
-        # so a scanned upload never holds up text uploads.
+        # PyTorch on macOS. Figures (a vision model) and scans (Docling) get
+        # workers of their own, so they never hold up text uploads.
         pool = ["--concurrency=1"] if sys.platform == "linux" else ["--pool=solo"]
         celery = [sys.executable, "-m", "celery", "-A", "backend.worker", "worker"]
         for command in (
             [*celery, "-Q", "cpu,io", "-n", "main@%h", *pool],
+            [*celery, "-Q", "vision", "-n", "vision@%h", *pool],
             [*celery, "-Q", "ocr", "-n", "ocr@%h", *pool],
             [sys.executable, "-m", "backend.dispatcher"],
         ):

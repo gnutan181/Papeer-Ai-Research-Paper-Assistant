@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Collection
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -195,11 +196,20 @@ def parse_pdf(
     )
 
 
-def ocr_pages(path: str, pages: list[int], directory: str) -> dict[int, str]:
-    """Docling (layout, tables and OCR) on these pages only: Markdown by page.
+@dataclass
+class DoclingPages:
+    """What Docling read on some pages: Markdown by page, and the tables."""
+
+    text: dict[int, str] = field(default_factory=dict)
+    tables: list[dict[str, Any]] = field(default_factory=list)  # page, box, markdown
+
+
+def ocr_pages(path: str, pages: list[int], directory: str) -> DoclingPages:
+    """Docling (layout, tables and OCR) on these pages only.
 
     The pages are copied into a small PDF first, so Docling spends nothing on
-    the pages that already have text. Raises when Docling fails."""
+    the other pages. Tables come with their box on the original page, in PDF
+    points from the top left. Raises when Docling fails."""
     import fitz
 
     subset = Path(directory) / "ocr-pages.pdf"
@@ -212,12 +222,29 @@ def ocr_pages(path: str, pages: list[int], directory: str) -> dict[int, str]:
             document = _converter(True).convert(subset).document
     finally:
         subset.unlink(missing_ok=True)
-    markdown = {}
+    result = DoclingPages()
     for position, page in enumerate(pages, start=1):
         text = document.export_to_markdown(page_no=position)
         # A picture without text leaves only its placeholder.
-        markdown[page] = text.replace("<!-- image -->", "").strip()
-    return markdown
+        result.text[page] = text.replace("<!-- image -->", "").strip()
+    for table in document.tables:
+        try:
+            place = table.prov[0]
+            height = document.pages[place.page_no].size.height
+            box = place.bbox.to_top_left_origin(height)
+            markdown = table.export_to_markdown(doc=document).strip()
+        except Exception as exc:  # noqa: BLE001 - one odd table must not lose the rest
+            logger.warning("A Docling table was skipped (%s)", type(exc).__name__)
+            continue
+        if markdown:
+            result.tables.append(
+                {
+                    "page": pages[place.page_no - 1],
+                    "box": [round(v, 1) for v in (box.l, box.t, box.r, box.b)],
+                    "markdown": markdown,
+                }
+            )
+    return result
 
 
 def ocr_element(

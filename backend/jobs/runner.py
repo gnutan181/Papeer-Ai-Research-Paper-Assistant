@@ -29,6 +29,11 @@ from backend.observability import log_context, tracer
 
 logger = logging.getLogger(__name__)
 PAUSING_CODES = {"rate_limited", "provider_unavailable", "network_error"}
+WORK = {
+    Phase.PREPARE: pipeline.prepare,
+    Phase.VISION: pipeline.describe,
+    Phase.OCR: pipeline.recognise,
+}
 DEADLINE = "deadline_exceeded"
 
 
@@ -73,6 +78,10 @@ class JobRun:
     def open(self) -> None:
         """Questions may search what is stored so far (of a first version)."""
         self._check(self._store.open_early(self.job))
+
+    def report(self, parts: dict) -> None:
+        """What is ready, and what each page still waits for."""
+        self._check(self._store.heartbeat(self.job, parts=parts))
 
     def progress(self, done: int, total: int) -> None:
         self._check(
@@ -152,8 +161,9 @@ class Runner:
             failure = Failure(DEADLINE, "Processing took too long in total.", run.current_stage)
             self._store.dead_letter(job, failure)
             return
-        # Every phase now stores page batches, so each one needs these services.
-        if wait := providers.paused_for("groq", "qdrant"):
+        # Every phase stores batches, so each needs Qdrant; figures need vision.
+        needed = ("vision", "qdrant") if phase is Phase.VISION else ("groq", "qdrant")
+        if wait := providers.paused_for(*needed):
             # Someone already found this provider to be down. Do not pile on.
             delay = wait + random.uniform(1, 15)
             if job.deadline_at and datetime.now(UTC).timestamp() + delay > (
@@ -175,7 +185,7 @@ class Runner:
                 if phase is Phase.PUBLISH:
                     pipeline.publish(run, settings, self._store.complete)
                 else:
-                    work = pipeline.prepare if phase is Phase.PREPARE else pipeline.recognise
+                    work = WORK[phase]
                     if not self._store.next_phase(job, work(run, settings)):
                         raise JobLostError
         except JobLostError:

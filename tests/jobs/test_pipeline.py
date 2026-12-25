@@ -12,12 +12,14 @@ from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedR
 from backend import guardrails, providers, vector_store, worker
 from backend.db import Phase, Stage, Status
 from backend.ingestion.asset_store import LocalAssetStore
+from backend.ingestion.docling_parser import DoclingPages
 from backend.ingestion.validators import ValidationError
 from backend.jobs import pipeline
 from backend.jobs.artifacts import Artifacts
 from backend.jobs.errors import JobError
 from backend.jobs.runner import JobRun
 from backend.jobs.store import ORPHAN_FILE_SECONDS, SETTLE_SECONDS, JobStore
+from backend.vision.schemas import FigureAnalysis
 
 pytestmark = pytest.mark.integration
 LONG = b"\n\n".join(f"Paragraph {i}. ".encode() + b"words " * 150 for i in range(30))
@@ -124,7 +126,7 @@ def test_image_pages_are_read_on_the_ocr_queue(system, user, monkeypatch):
 
     def ocr(_path, pages, _directory):
         read.append(pages)
-        return {page: f"Scanned page {page} " + "ink " * 30 for page in pages}
+        return DoclingPages({page: f"Scanned page {page} " + "ink " * 30 for page in pages})
 
     monkeypatch.setattr(pipeline, "ocr_pages", ocr)
     job = system.submit(user, pdf.tobytes(), "mixed.pdf")
@@ -164,7 +166,9 @@ def test_a_fully_scanned_pdf_without_readable_text_fails(system, user, monkeypat
 
     pdf = fitz.open()
     pdf.new_page()
-    monkeypatch.setattr(pipeline, "ocr_pages", lambda _p, pages, _d: dict.fromkeys(pages, ""))
+    monkeypatch.setattr(
+        pipeline, "ocr_pages", lambda _p, pages, _d: DoclingPages(dict.fromkeys(pages, ""))
+    )
     job = system.submit(user, pdf.tobytes(), "blank.pdf")
     system.settle()
     assert system.job(job).error_code == "no_text"
@@ -690,7 +694,7 @@ def test_progress_is_visible_while_running(system, user, monkeypatch):
     system.settle()
     assert system.job(job).chunk_count
     total = seen[0][2]  # pages (here, parts of the text)
-    assert seen[0] == (Stage.EMBEDDING, 0, total) and seen[-1] == (Stage.INDEXING, total, total)
+    assert seen[0] == (Stage.EMBEDDING, 0, total) and seen[-1] == (Stage.FINALIZING, total, total)
     assert (Stage.INDEXING, pipeline.PAGE_BATCH, total) in seen  # after the first batch
     done = [value for _, value, _ in seen]
     assert done == sorted(done) and all(value <= total for value in done)
@@ -721,3 +725,142 @@ def test_connection_resets_to_qdrant_check_ownership_again(system, user, monkeyp
     )
     system.step()
     assert len(calls) == 1 and system.job(job).status == Status.CANCELLED
+
+
+# ── Mixed PDFs: text, tables, figures ─────────────────────────────────────────
+
+
+def _mixed_pdf():
+    """One page: a heading and text, a ruled table, a chart, and an icon."""
+    import fitz
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((72, 60), "1 Introduction", fontsize=16, fontname="hebo")
+    for line in range(6):
+        page.insert_text((72, 90 + 14 * line), f"Body sentence {line} about results.", fontsize=10)
+    page.insert_text((72, 200), "Table 1: Scores of the models.", fontsize=10)
+    cells = [["Model", "BLEU", "Cost"], ["Base", "27.3", "3.3"], ["Big", "28.4", "23.0"]]
+    for row, values in enumerate(cells):
+        for column, text in enumerate(values):
+            rect = fitz.Rect(72 + 150 * column, 210 + 20 * row, 222 + 150 * column, 230 + 20 * row)
+            page.draw_rect(rect, color=(0, 0, 0), width=0.8)
+            page.insert_text((rect.x0 + 4, rect.y1 - 6), text, fontsize=9)
+    chart = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 300, 200), 0)
+    chart.set_rect(chart.irect, (40, 120, 200))
+    page.insert_image(fitz.Rect(72, 320, 372, 520), pixmap=chart)
+    page.insert_text((72, 540), "Figure 1: Accuracy grows with model size.", fontsize=10)
+    icon = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), 0)
+    page.insert_image(fitz.Rect(520, 20, 540, 40), pixmap=icon)  # too small to describe
+    return pdf.tobytes()
+
+
+def _chart(_image=None, _settings=None):
+    return FigureAnalysis(
+        asset_type="chart",
+        summary="Accuracy rises from 60% to 90% as models grow.",
+        visible_values=["60%", "90%"],
+    )
+
+
+def test_a_mixed_pdf_publishes_text_then_tables_then_figures(system, user, monkeypatch):
+    seen = []
+    monkeypatch.setattr(pipeline, "analyze_figure", lambda image, s: seen.append(image) or _chart())
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    version = f"{job.document_id}:1"
+    system.step()  # prepare: the text, then the ruled table
+    prepared = system.job(job)
+    assert prepared.phase == Phase.VISION
+    assert [*system.store.searchable(user)] == [version]  # questions work already
+    assert prepared.parts["waiting"] == {"1": ["figure"]}  # "1 chart still processing"
+    assert prepared.parts["ready"] == {"table": 1}
+    system.dispatch()
+    assert system.redis[0].phase == Phase.VISION  # the background queue
+    system.settle()
+    _completed(system, job)
+    assert len(seen) == 1 and seen[0].startswith(b"\x89PNG")  # the chart; not the icon or table
+    chunks = vector_store.list_chunks(str(user), version)
+    assert {chunk["type"] for chunk in chunks} == {"text", "table", "chart"}
+    table = next(chunk for chunk in chunks if chunk["type"] == "table")
+    assert "| Base | 27.3 | 3.3 |" in table["text"] and table["text"].startswith("Table 1 on page 1")
+    assert table["box"] == [72.0, 210.0, 522.0, 270.0]
+    chart = next(chunk for chunk in chunks if chunk["type"] == "chart")
+    assert chart["box"] == [72.0, 320.0, 372.0, 520.0]
+    assert "Caption: Figure 1: Accuracy grows" in chart["text"] and "90%" in chart["text"]
+    text = next(chunk for chunk in chunks if chunk["type"] == "text")
+    assert text["section"] == "1 Introduction" and len(text["box"]) == 4
+    parts = system.job(job).parts
+    assert parts["waiting"] == {} and parts["ready"] == {"table": 1, "chart": 1}
+
+
+def test_a_busy_vision_model_delays_only_the_figures(system, user, monkeypatch):
+    response = httpx.Response(
+        429, headers={"retry-after": "120"}, request=httpx.Request("POST", "https://groq")
+    )
+    monkeypatch.setattr(pipeline, "analyze_figure", _chart)
+    _fails(monkeypatch, pipeline, "analyze_figure", groq.RateLimitError("busy", response=response, body=None))
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.step()
+    system.step()  # the vision model is busy
+    waiting = system.job(job)
+    assert (waiting.status, waiting.error_code) == (Status.RETRYING, "rate_limited")
+    assert providers.paused_for("vision") > 60 and not providers.paused_for("groq", "qdrant")
+    assert system.store.searchable(user)  # the text still answers
+    other = system.submit(uuid.uuid4(), LONG)
+    system.settle()
+    _completed(system, other)  # other uploads are not held up
+    providers.get_redis().flushdb()
+    system.settle(skipping=200)
+    _completed(system, job)
+
+
+def test_a_figure_the_model_cannot_read_is_skipped(system, user, monkeypatch):
+    def unreadable(_image, _settings):
+        raise ValueError("not JSON")
+
+    monkeypatch.setattr(pipeline, "analyze_figure", unreadable)
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.settle()
+    done = _completed(system, job)
+    assert done.warnings == [pipeline.NOT_DESCRIBED]
+    assert done.attempt_count == 1
+
+
+def test_a_vision_model_that_stays_down_does_not_fail_the_document(
+    system, user, monkeypatch
+):
+    monkeypatch.setattr(pipeline, "analyze_figure", _chart)
+    _fails(monkeypatch, pipeline, "analyze_figure", ConnectionError("down"), times=99)
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.settle(skipping=2000)
+    done = _completed(system, job)
+    assert done.warnings == [pipeline.NOT_DESCRIBED]
+
+
+def test_hard_tables_are_read_by_docling_on_the_ocr_queue(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "Table 2: Results without ruled lines.", fontsize=10)
+    for row, text in enumerate(["Model    BLEU", "Base     27.3", "Big      28.4"]):
+        page.insert_text((72, 100 + 14 * row), text, fontsize=10)
+    box = [72.0, 90.0, 300.0, 140.0]
+    markdown = "Table 2: Results without ruled lines.\n\n| Model | BLEU |\n|---|---|\n| Big | 28.4 |"
+    read = []
+
+    def docling(_path, pages, _directory):
+        read.append(pages)
+        return DoclingPages({}, [{"page": 1, "box": box, "markdown": markdown}])
+
+    monkeypatch.setattr(pipeline, "ocr_pages", docling)
+    job = system.submit(user, pdf.tobytes(), "hard.pdf")
+    system.step()
+    assert system.job(job).phase == Phase.OCR
+    assert system.job(job).parts["waiting"] == {"1": ["tables"]}
+    system.settle()
+    _completed(system, job)
+    assert read == [[1]]
+    chunks = vector_store.list_chunks(str(user), f"{job.document_id}:1")
+    table = next(chunk for chunk in chunks if chunk["type"] == "table")
+    assert table["text"].startswith("Table 2 on page 1") and table["box"] == box
