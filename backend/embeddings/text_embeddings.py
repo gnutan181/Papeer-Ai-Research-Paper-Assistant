@@ -3,6 +3,8 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 
+from backend.model_loading import LOAD_LOCK
+
 TEXT_MODEL = "BAAI/bge-small-en-v1.5"
 _model = None
 _lock = threading.Lock()
@@ -12,9 +14,10 @@ def get_text_embedder():
     global _model
     with _lock:
         if _model is None:
-            from sentence_transformers import SentenceTransformer
+            with LOAD_LOCK:
+                from sentence_transformers import SentenceTransformer
 
-            _model = SentenceTransformer(TEXT_MODEL)
+                _model = SentenceTransformer(TEXT_MODEL)
     return _model
 
 

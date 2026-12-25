@@ -41,6 +41,7 @@ from backend.guardrails import (
     is_prescanned,
     screen_documents_for_indexing,
 )
+from backend.model_loading import LOAD_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -640,9 +641,10 @@ def get_reranker() -> Any:
     global _reranker
     with _reranker_lock:
         if _reranker is None:
-            from sentence_transformers import CrossEncoder
+            with LOAD_LOCK:
+                from sentence_transformers import CrossEncoder
 
-            _reranker = CrossEncoder(RERANKER_MODEL)
+                _reranker = CrossEncoder(RERANKER_MODEL)
     return _reranker
 
 

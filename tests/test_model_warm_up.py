@@ -60,6 +60,46 @@ def test_each_model_loads_once_however_many_questions_ask(unloaded):
     assert unloaded == {"text": 1, "reranker": 1}
 
 
+def test_different_models_never_load_at_the_same_time(monkeypatch):
+    """Two threads inside transformers at once make one of the loads fail."""
+    import sentence_transformers
+    import transformers
+
+    from backend import guardrails
+
+    loading, most = [], []
+
+    def load(*_args, **_kwargs):
+        loading.append(1)
+        most.append(len(loading))
+        time.sleep(0.05)
+        loading.pop()
+        return SimpleNamespace(eval=lambda: None)
+
+    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", load)
+    monkeypatch.setattr(sentence_transformers, "CrossEncoder", load)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", load)
+    monkeypatch.setattr(
+        transformers.AutoModelForSequenceClassification, "from_pretrained", load
+    )
+    monkeypatch.setattr(text_embeddings, "_model", None)
+    monkeypatch.setattr(vector_store, "_reranker", None)
+    threads = [
+        threading.Thread(target=target)
+        for target in (
+            guardrails.LocalPromptGuard("guard")._load,
+            text_embeddings.get_text_embedder,
+            vector_store.get_reranker,
+        )
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(most) == 4
+    assert max(most) == 1
+
+
 def test_main_and_figure_indexes_share_one_text_model(unloaded):
     vector_store._get_embeddings().embed_query("q")
     text_embeddings.embed_texts(["figure caption"])

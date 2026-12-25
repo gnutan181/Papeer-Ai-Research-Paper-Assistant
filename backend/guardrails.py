@@ -29,6 +29,7 @@ from langchain_core.documents import Document
 
 from backend import providers
 from backend.config import Settings
+from backend.model_loading import LOAD_LOCK
 from backend.tracing import describe, in_this_context, observe
 
 logger = logging.getLogger(__name__)
@@ -253,13 +254,14 @@ class LocalPromptGuard:
     def _load(self) -> None:
         if self._model is not None:
             return
-        _allow_torchscript_decorators()
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+        with LOAD_LOCK:
+            _allow_torchscript_decorators()
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        started = time.perf_counter()
-        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        model = AutoModelForSequenceClassification.from_pretrained(self.model_name)
-        model.eval()
+            started = time.perf_counter()
+            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            model = AutoModelForSequenceClassification.from_pretrained(self.model_name)
+            model.eval()
         self._model = model
         logger.info(
             "Loaded local Prompt Guard in %.1fs.", time.perf_counter() - started

@@ -4,6 +4,8 @@ import threading
 from collections.abc import Sequence
 from io import BytesIO
 
+from backend.model_loading import LOAD_LOCK
+
 VISUAL_MODEL = "google/siglip2-base-patch16-224"
 # SigLIP2 reads the text's meaning from the last position, and was trained with
 # every text in lower case and padded to this length. Other padding gives a
@@ -17,11 +19,12 @@ def _load():
     global _model, _processor
     with _lock:
         if _model is None:
-            from transformers import AutoModel, AutoProcessor
+            with LOAD_LOCK:
+                from transformers import AutoModel, AutoProcessor
 
-            _processor = AutoProcessor.from_pretrained(VISUAL_MODEL)
-            _model = AutoModel.from_pretrained(VISUAL_MODEL)
-            _model.eval()
+                _processor = AutoProcessor.from_pretrained(VISUAL_MODEL)
+                _model = AutoModel.from_pretrained(VISUAL_MODEL)
+                _model.eval()
     return _model, _processor
 
 
