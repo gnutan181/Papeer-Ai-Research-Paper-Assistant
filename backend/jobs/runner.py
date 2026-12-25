@@ -164,6 +164,8 @@ class Runner:
                     pipeline.prepare(run, settings)
                     if not self._store.next_phase(job, Phase.PUBLISH):
                         raise JobLostError
+                    # Otherwise the next phase waits for the dispatcher's next look.
+                    providers.wake_dispatcher()
                 else:
                     pipeline.publish(run, settings, self._store.complete)
         except JobLostError:

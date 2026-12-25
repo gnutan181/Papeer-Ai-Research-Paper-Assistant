@@ -157,6 +157,33 @@ def _forget_connections(**_kwargs: object) -> None:
     shared_client.cache_clear()
 
 
+@signals.worker_process_init.connect
+def _start_warm_up(**_kwargs: object) -> None:
+    """Load the models beside start-up, so the first document does not wait for
+    them. A job that comes first waits for the same load. In a thread, because
+    Celery replaces a child that takes more than four seconds to start."""
+    queues = frozenset(app.amqp.queues.consume_from)
+    threading.Thread(target=_warm_up, args=(queues,), name="warm-up", daemon=True).start()
+
+
+def _warm_up(queues: frozenset[str]) -> None:
+    """Load only what this worker's queues use. Never raises: a job loads what
+    is missing and reports its own errors."""
+    try:
+        from backend import guardrails
+        from backend.embeddings.text_embeddings import embed_texts
+        from backend.jobs import runner  # noqa: F401 - its imports take seconds
+
+        settings = load_settings()
+        if "cpu" in queues:
+            embed_texts(["warm-up"])
+        if "io" in queues:
+            guardrails.warm_up(settings)
+        logger.info("Models ready")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Models did not load yet (%s)", type(exc).__name__)
+
+
 @signals.worker_shutting_down.connect
 def _stop(**_kwargs: object) -> None:
     logger.info("Stopping: running jobs end at their next checkpoint")

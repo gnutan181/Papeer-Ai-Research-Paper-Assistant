@@ -59,6 +59,19 @@ def _completed(system, job, chunks=None):
 # ── Success ───────────────────────────────────────────────────────────────────
 
 
+def test_the_second_phase_starts_without_waiting_for_the_dispatchers_next_look(
+    system, user, monkeypatch
+):
+    due = []
+    monkeypatch.setattr(
+        providers, "wake_dispatcher", lambda: due.append(system.store.seconds_until_work())
+    )
+    system.submit(user)
+    system.step()
+    # Called once, after the publish message was committed, so it is found.
+    assert len(due) == 1 and due[0] <= 0
+
+
 def test_a_document_goes_through_every_stage(system, user):
     job = system.submit(user, LONG)
     assert system.store.searchable(user) == {}
