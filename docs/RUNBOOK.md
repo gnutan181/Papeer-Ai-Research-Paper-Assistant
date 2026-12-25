@@ -31,6 +31,8 @@ models are cached. Until then every check fails closed.
 
 ## Deploying
 
+For one small server, follow [HOSTING.md](HOSTING.md) instead.
+
 1. **Neon:** create a project and copy its connection string to `DATABASE_URL`.
 2. **Supabase:** create a project. Set `SUPABASE_URL` and
    `SUPABASE_PUBLISHABLE_KEY`. Under Authentication > URL Configuration, add the

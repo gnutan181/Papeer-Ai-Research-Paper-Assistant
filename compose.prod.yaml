@@ -1,0 +1,100 @@
+# All of Papeer on one server, with HTTPS. docs/HOSTING.md has the steps.
+#
+#   docker compose -f compose.prod.yaml up -d --build
+#
+# Settings come from .env next to this file, plus SITE_DOMAIN. Only Caddy is
+# reachable from the internet. PostgreSQL, Qdrant, sign-in and files stay on
+# Neon, Qdrant Cloud, Supabase and R2 (ASSET_STORE=r2 is required).
+name: papeer
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-app: &app
+  build: .
+  image: papeer
+  env_file: .env
+  environment:
+    # The Redis below, whatever .env says for local development.
+    REDIS_URL: redis://redis:6379/0
+    PAPEER_ENV: production
+  volumes: ["models:/models"]
+  restart: unless-stopped
+  logging: *logging
+  # Workers hand over their job at the next checkpoint when told to stop.
+  stop_grace_period: 75s
+  depends_on:
+    redis: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:?Set SITE_DOMAIN in .env, for example my-papeer.duckdns.org}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    logging: *logging
+    depends_on: [web, api]
+
+  web:
+    build: ./frontend
+    image: papeer-web
+    restart: unless-stopped
+    logging: *logging
+
+  api:
+    <<: *app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/health/live', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 4
+
+  worker-main:
+    <<: *app
+    command: celery -A backend.worker worker -Q cpu,io -n main@%h --concurrency=1
+
+  worker-vision:
+    <<: *app
+    command: celery -A backend.worker worker -Q vision -n vision@%h --concurrency=1
+
+  worker-ocr:
+    <<: *app
+    command: celery -A backend.worker worker -Q ocr -n ocr@%h --concurrency=1
+
+  dispatcher:
+    <<: *app
+    command: python -m backend.dispatcher
+
+  # Updates the database tables, then exits. The others wait for it.
+  migrate:
+    <<: *app
+    command: alembic upgrade head
+    restart: "no"
+    depends_on: []
+
+  redis:
+    image: redis:8-alpine
+    # Persist the queue, and never drop jobs to free memory.
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    volumes: ["redis:/data"]
+    restart: unless-stopped
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  models:
+  redis:
+  caddy_data:
+  caddy_config:

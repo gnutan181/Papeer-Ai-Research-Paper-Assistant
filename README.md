@@ -239,6 +239,11 @@ averages. Changes above without a #2 or #4 were already in place before:
 
 In the last run, the first pages could be searched after about 57 s.
 
+### Put it online
+
+[docs/HOSTING.md](docs/HOSTING.md) runs all of Papeer on one server with
+`compose.prod.yaml`, step by step.
+
 ### Run locally
 
 You need Node.js 22 or newer, Docker (for Redis), and free Neon and Supabase
