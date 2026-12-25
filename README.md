@@ -214,6 +214,32 @@ workers and provider outages are recovered automatically; what cannot be
 recovered ends in a dead-letter list. [docs/JOBS.md](docs/JOBS.md) explains the
 design and [docs/RUNBOOK.md](docs/RUNBOOK.md) covers deployment and incidents.
 
+### How PDF upload was made faster
+
+The changes below cut repeated work and waiting. Every page is still scanned
+for prompt injection before it can be searched.
+
+| What was slow | What changed |
+| --- | --- |
+| Docling ran layout, table and OCR models on every page | PyMuPDF reads pages that have a text layer; Docling is kept for scans and hard tables |
+| The safety scan called Prompt Guard on Groq, at most 10 requests a minute | Prompt Guard runs on the local machine, with no request limit |
+| Nothing could be asked until the whole document was done | Pages are published 8 at a time, and a paper shows Ready once all its text is searchable |
+| Each small database query took several round trips to a distant server | Reads and single-statement writes take one ([#2](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/2)) |
+| Models loaded on the first upload, and the next phase could wait 15 s to start | Models load when the worker starts, and the next phase starts at once ([#2](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/2)) |
+| Figures waited for the vision model's rate limit while nothing else ran | Figures are described while text and tables are read ([#4](https://github.com/gnutan181/Papeer-Ai-Research-Paper-Assistant/pull/4)) |
+
+Measured from the logs of one upload before and one after #2, each about 15
+pages, on a Windows PC far from the database. These are single runs, not
+averages, and the first three changes above were already in place before #2:
+
+| Time from upload until | Before #2 | After #2 |
+| --- | --- | --- |
+| All text is searchable | about 2 min 20 s | about 1 min 22 s |
+| Figures and tables are finished | 7 min 45 s | 5 min 22 s |
+
+#4 has only been timed in a test so far, with simulated network delay and a
+stand-in for Groq: figures and tables finished in 133 s instead of 238 s.
+
 ### Run locally
 
 You need Node.js 22 or newer, Docker (for Redis), and free Neon and Supabase
