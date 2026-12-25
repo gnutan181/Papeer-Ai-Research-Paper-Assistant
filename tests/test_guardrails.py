@@ -83,6 +83,8 @@ def _settings(**overrides) -> Settings:
         "qdrant_api_key": "test",
         "tavily_api_key": "test",
         "guardrails_enabled": True,
+        # These tests drive the Groq client; "local" is the code default.
+        "prompt_guard_backend": "groq",
     }
     values.update(overrides)
     return Settings(**values)
