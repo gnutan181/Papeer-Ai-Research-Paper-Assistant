@@ -62,6 +62,9 @@ class Settings:
     r2_public_base_url: str = ""
     enable_ocr: bool = True
     enable_vision: bool = True
+    # Describes charts and images at upload. Groq retires models: when this
+    # one goes, set VISION_MODEL (see console.groq.com/docs/vision).
+    vision_model: str = "qwen/qwen3.8-27b"
     enable_image_embeddings: bool = True
     enable_audio_input: bool = True
     max_file_size_mb: int = 20
@@ -161,6 +164,7 @@ def load_settings() -> Settings:
             r2_public_base_url=os.getenv("R2_PUBLIC_BASE_URL", "").strip(),
             enable_ocr=_flag(os.getenv("ENABLE_OCR"), True),
             enable_vision=_flag(os.getenv("ENABLE_VISION"), True),
+            vision_model=os.getenv("VISION_MODEL", "qwen/qwen3.8-27b").strip(),
             enable_image_embeddings=_flag(os.getenv("ENABLE_IMAGE_EMBEDDINGS"), True),
             enable_audio_input=_flag(os.getenv("ENABLE_AUDIO_INPUT"), True),
             max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", "20")),

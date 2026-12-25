@@ -18,7 +18,7 @@ def analyze_figure(
         client = Groq(api_key=settings.groq_api_key, timeout=30)
     encoded = base64.b64encode(image).decode("ascii")
     response = client.chat.completions.create(
-        model="meta-llama/llama-4-scout-17b-16e-instruct",
+        model=settings.vision_model,
         response_format={"type": "json_object"},
         messages=[
             {
