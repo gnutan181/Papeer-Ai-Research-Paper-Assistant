@@ -97,7 +97,7 @@ question, document text or keys (NeMo's own text-bearing INFO logs are muted).
 | `GUARDRAIL_TIMEOUT_SECONDS` | `10` | Per-call timeout for the guardrail models |
 | `PROMPT_GUARD_MODEL` | `meta-llama/llama-prompt-guard-2-86m` | Injection / jailbreak classifier |
 | `SAFETY_GUARD_MODEL` | `openai/gpt-oss-safeguard-20b` | Content-safety classifier |
-| `PROMPT_GUARD_BACKEND` | `groq` | `local` runs Prompt Guard 2 in-process with transformers instead of on Groq: no request limit, loaded once when the API and the worker start, about 50 ms a check on a CPU, and all sources of a question scored in one batch (needs `HF_TOKEN` and Meta's licence accepted on Hugging Face). With `groq`, checks wait for `PROMPT_GUARD_RPM`, so a web answer can spend most of its time in the scan and a 15-page paper takes about 4 minutes to become ready. Time it with `uv run python scripts/bench_prompt_guard.py` |
+| `PROMPT_GUARD_BACKEND` | `local` | `local` runs Prompt Guard 2 in-process with transformers instead of on Groq: no request limit, loaded once when the API and the worker start, about 50 ms a check on a CPU, and all sources of a question scored in one batch (needs `hf auth login` or `HF_TOKEN`, and Meta's licence accepted on Hugging Face). With `groq`, checks wait for `PROMPT_GUARD_RPM`, so a web answer can spend most of its time in the scan and a 15-page paper takes about 4 minutes to become ready. Time it with `uv run python scripts/bench_prompt_guard.py` |
 | `PROMPT_GUARD_LOCAL_MODEL` | `meta-llama/Llama-Prompt-Guard-2-86M` | Hugging Face model used by the local backend |
 | `PROMPT_GUARD_RPM` | `10` | Prompt Guard requests per minute this process sends to Groq; extra requests wait their turn instead of failing on 429. `0` turns the limit off |
 | `SAFETY_GUARD_RPM` | `0` | The same limit for the safety model (off by default) |
@@ -204,8 +204,8 @@ flowchart LR
   API -- "document, job and outbox row" --> DB[(Neon PostgreSQL)]
   D[Dispatcher] --> DB
   D -- job id --> Q[(Redis)]
-  Q --> W[Celery worker]
-  W -- "parse, embed, scan, index" --> V[(Qdrant)]
+  Q --> W[Celery workers]
+  W -- "text first, then tables, figures and scans; 8 pages at a time" --> V[(Qdrant)]
   W -- "progress and result" --> DB
 ```
 
@@ -227,7 +227,8 @@ uv run main.py
 
 Fill in `.env` before the last command; `.env.example` explains every value.
 `uv run main.py` starts Redis, updates the database tables, and runs the API,
-worker, dispatcher and web UI. Open http://localhost:3000. Ctrl+C stops all but
+the workers (`main`, `vision` for charts and images, `ocr` for scanned
+pages and hard tables), dispatcher and web UI. Open http://localhost:3000. Ctrl+C stops all but
 Redis (`docker compose stop redis`). Use `--api-port` and `--web-port` to
 change the ports.
 
@@ -242,7 +243,9 @@ To run the parts separately:
 docker compose up -d redis
 uv run alembic upgrade head
 uv run uvicorn backend.api:app --port 8000
-uv run celery -A backend.worker worker -Q cpu,io --pool=solo
+uv run celery -A backend.worker worker -Q cpu,io -n main@%h --pool=solo
+uv run celery -A backend.worker worker -Q vision -n vision@%h --pool=solo
+uv run celery -A backend.worker worker -Q ocr -n ocr@%h --pool=solo
 uv run python -m backend.dispatcher
 npm --prefix frontend run dev
 ```

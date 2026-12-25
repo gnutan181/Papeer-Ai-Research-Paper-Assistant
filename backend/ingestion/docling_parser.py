@@ -1,16 +1,21 @@
-"""PDF extraction: PyMuPDF for PDFs with a text layer, Docling for scanned ones.
+"""PDF extraction, page by page: PyMuPDF for pages with a text layer, Docling
+for pages that are images.
 
-Docling runs layout, table and OCR models on every page: minutes for a paper on
-a CPU. Nearly every research paper already has a text layer, which PyMuPDF
-reads in well under a second, so Docling is kept for PDFs whose pages are
-mostly images. Docling is imported only then, so text-only installs and unit
-tests never load its models.
+Docling runs layout, table and OCR models: about half a minute a page on a
+CPU. Nearly every page of a research paper has a text layer, which PyMuPDF
+reads in well under a second, so only image pages go to Docling. A mixed PDF
+keeps both kinds, and the job system runs Docling on its own queue (see
+backend/jobs/pipeline.py), so a scanned upload does not hold up text ones.
+Docling is imported only for OCR, so text-only installs and unit tests never
+load its models.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Collection
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -88,20 +93,20 @@ def _element(
     )
 
 
-# A PDF counts as scanned when at least this share of its pages has almost no text.
-SCANNED_SHARE = 0.5
 DOCLING_FAILED = "Docling was unavailable or failed; used the controlled text-only PDF fallback."
 
 
-def is_scanned(path: str) -> bool:
-    """Whether most pages are images without a text layer, so need OCR."""
+def image_pages(path: str) -> list[int]:
+    """Numbers (from 1) of the pages without a text layer: scans and pictures.
+    Only these need OCR; every other page is read directly."""
     import fitz
 
     with fitz.open(path) as doc:
-        if not doc.page_count:
-            return False
-        sparse = sum(should_use_ocr(page.get_text("text")) for page in doc)
-        return sparse / doc.page_count >= SCANNED_SHARE
+        return [
+            number
+            for number, page in enumerate(doc, start=1)
+            if should_use_ocr(page.get_text("text"))
+        ]
 
 
 def _pymupdf_fallback(
@@ -111,36 +116,39 @@ def _pymupdf_fallback(
     filename: str,
     settings: Settings,
     warning: str | None = DOCLING_FAILED,
+    skip_pages: Collection[int] = (),
 ) -> tuple[list[DocumentElement], list[str]]:
     import fitz
 
-    doc = fitz.open(path)
-    if doc.page_count > settings.max_pdf_pages:
-        raise ValueError(
-            f"PDF has {doc.page_count} pages; the limit is {settings.max_pdf_pages}."
-        )
-    elements: list[DocumentElement] = []
-    warnings = [warning] if warning else []
-    for index, page in enumerate(doc, start=1):
-        text = page.get_text("text").strip()
-        method = "pymupdf_fallback"
-        content_type = "ocr" if should_use_ocr(text) else "text"
-        if text:
-            elements.append(
-                _element(
-                    document_id,
-                    session_id,
-                    filename,
-                    index,
-                    content_type,
-                    text,
-                    method,
-                    extraction_confidence=0.6 if content_type == "ocr" else 0.9,
-                )
+    # Closed on every path: on Windows an open file cannot be deleted.
+    with fitz.open(path) as doc:
+        if doc.page_count > settings.max_pdf_pages:
+            raise ValueError(
+                f"PDF has {doc.page_count} pages; the limit is {settings.max_pdf_pages}."
             )
-        else:
-            warnings.append(f"Page {index} contained no extractable text.")
-    doc.close()
+        elements: list[DocumentElement] = []
+        warnings = [warning] if warning else []
+        for index, page in enumerate(doc, start=1):
+            if index in skip_pages:
+                continue  # read by OCR instead
+            text = page.get_text("text").strip()
+            method = "pymupdf_fallback"
+            content_type = "ocr" if should_use_ocr(text) else "text"
+            if text:
+                elements.append(
+                    _element(
+                        document_id,
+                        session_id,
+                        filename,
+                        index,
+                        content_type,
+                        text,
+                        method,
+                        extraction_confidence=0.6 if content_type == "ocr" else 0.9,
+                    )
+                )
+            else:
+                warnings.append(f"Page {index} contained no extractable text.")
     return elements, warnings
 
 
@@ -171,37 +179,78 @@ def parse_pdf(
     session_id: str,
     settings: Settings,
     asset_store: AssetStore | None = None,
+    skip_pages: Collection[int] = (),
 ) -> tuple[list[DocumentElement], list[str]]:
-    """Extract text/table/figure elements. Individual conversion errors are warnings."""
-    filename = Path(path).name
-    if not settings.enable_ocr or not is_scanned(path):
-        # A text layer is there: read it directly, one element per page.
-        return _pymupdf_fallback(
-            path, document_id, session_id, filename, settings, warning=None
-        )
+    """One element per page with a text layer, read by PyMuPDF in well under a
+    second. Pages in ``skip_pages`` are left out: OCR reads them later
+    (``ocr_pages``), on their own queue."""
+    del asset_store
+    return _pymupdf_fallback(
+        path,
+        document_id,
+        session_id,
+        Path(path).name,
+        settings,
+        warning=None,
+        skip_pages=skip_pages,
+    )
+
+
+@dataclass
+class DoclingPages:
+    """What Docling read on some pages: Markdown by page, and the tables."""
+
+    text: dict[int, str] = field(default_factory=dict)
+    tables: list[dict[str, Any]] = field(default_factory=list)  # page, box, markdown
+
+
+def ocr_pages(path: str, pages: list[int], directory: str) -> DoclingPages:
+    """Docling (layout, tables and OCR) on these pages only.
+
+    The pages are copied into a small PDF first, so Docling spends nothing on
+    the other pages. Tables come with their box on the original page, in PDF
+    points from the top left. Raises when Docling fails."""
+    import fitz
+
+    subset = Path(directory) / "ocr-pages.pdf"
+    with fitz.open(path) as source, fitz.open() as part:
+        for page in pages:
+            part.insert_pdf(source, from_page=page - 1, to_page=page - 1)
+        part.save(subset)
     try:
         with _converter_lock:
-            result = _converter(settings.enable_ocr).convert(path)
-        document = result.document
-        # Markdown preserves Docling reading order/table representation and is
-        # deliberately one bounded page-ish element when granular items differ
-        # across Docling minor versions.
-        markdown = document.export_to_markdown()
-        if not markdown.strip():
-            return _pymupdf_fallback(path, document_id, session_id, filename, settings)
-        element = _element(
-            document_id,
-            session_id,
-            filename,
-            1,
-            "text",
-            markdown,
-            "docling",
-            extraction_confidence=0.9,
-        )
-        return [element], []
-    except Exception as exc:  # noqa: BLE001 - Docling optional dependency has broad backend errors.
-        logger.warning(
-            "Docling conversion failed; falling back: %s", type(exc).__name__
-        )
-        return _pymupdf_fallback(path, document_id, session_id, filename, settings)
+            document = _converter(True).convert(subset).document
+    finally:
+        subset.unlink(missing_ok=True)
+    result = DoclingPages()
+    for position, page in enumerate(pages, start=1):
+        text = document.export_to_markdown(page_no=position)
+        # A picture without text leaves only its placeholder.
+        result.text[page] = text.replace("<!-- image -->", "").strip()
+    for table in document.tables:
+        try:
+            place = table.prov[0]
+            height = document.pages[place.page_no].size.height
+            box = place.bbox.to_top_left_origin(height)
+            markdown = table.export_to_markdown(doc=document).strip()
+        except Exception as exc:  # noqa: BLE001 - one odd table must not lose the rest
+            logger.warning("A Docling table was skipped (%s)", type(exc).__name__)
+            continue
+        if markdown:
+            result.tables.append(
+                {
+                    "page": pages[place.page_no - 1],
+                    "box": [round(v, 1) for v in (box.l, box.t, box.r, box.b)],
+                    "markdown": markdown,
+                }
+            )
+    return result
+
+
+def ocr_element(
+    document_id: str, session_id: str, filename: str, page: int, text: str
+) -> DocumentElement:
+    return _element(
+        document_id, session_id, filename, page, "ocr", text, "docling",
+        extraction_confidence=0.8,
+    )

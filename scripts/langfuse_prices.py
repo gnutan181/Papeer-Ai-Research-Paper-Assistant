@@ -47,6 +47,8 @@ MODELS = {
         "TOKENS",
         per_token(0.04, 0.04),
     ),
+    # Describes charts and images at upload (VISION_MODEL).
+    "groq/qwen3.8-27b": (r"(?i)^(qwen/)?qwen3\.8-27b$", "TOKENS", per_token(0.80, 4.00)),
     "groq/whisper-large-v3": (r"(?i)^whisper-large-v3$", "SECONDS", per_audio_second(0.111)),
     "groq/whisper-large-v3-turbo": (
         r"(?i)^whisper-large-v3-turbo$",
@@ -95,6 +97,13 @@ def main() -> None:
             response = client.put(f"/api/public/models/{existing[name]}", json=definition)
         else:
             response = client.post("/api/public/models", json=definition)
+        if response.status_code == 403:
+            raise SystemExit(
+                "Langfuse refused: this API key may not change model prices (it needs the "
+                '"models:CUD" permission). Create a key that may, in Langfuse: Settings > '
+                "API Keys, and put it in .env; or add the prices by hand in Settings > "
+                "Models, as listed in MODELS in this script."
+            )
         response.raise_for_status()
         print(("Updated " if name in existing else "Added ") + name)
 

@@ -1,14 +1,17 @@
 "use client";
 
 // The side panel that shows how a document was split for search: every chunk
-// a question can find, grouped by the page it came from, with a search box
-// and, for PDFs, a link that opens the original at that page.
+// a question can find, grouped by the page it came from, with its type (text,
+// table, chart or image), what each page still waits for, a search box and,
+// for PDFs, links that open the PDF with every chunk highlighted and numbered.
 
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { api, type Chunk, type DocumentChunks } from "@/lib/api";
+import { api, describeParts, pageWaiting, type Chunk, type DocumentChunks, type Parts } from "@/lib/api";
 import { CloseIcon, SearchIcon } from "./Icons";
 
-type Props = { documentId: string; title: string; onClose: () => void };
+type Props = { documentId: string; title: string; parts: Parts | null; onClose: () => void };
+
+const KIND_NAMES = { table: "Table", chart: "Chart", image: "Image" } as const;
 
 type Loaded<T> = { state: "loading" } | { state: "ready"; value: T } | { state: "failed"; error: string };
 
@@ -27,7 +30,8 @@ function Highlighted({ text, query }: { text: string; query: string }) {
   );
 }
 
-/** The original PDF as a blob: URL, so a chunk can open it at its page. */
+/** The PDF as a blob: URL, so a chunk can open it at its page: an upload with
+ *  its chunks highlighted and numbered, or an ArXiv paper as it is. */
 function useOriginalPdf(chunks: DocumentChunks | null): string | null {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -38,7 +42,8 @@ function useOriginalPdf(chunks: DocumentChunks | null): string | null {
     api
       .sourceDocument(`${chunks.document_id}:${chunks.version}`)
       .then((info) => {
-        const path = info.arxiv_id ? `/api/arxiv/${info.arxiv_id}/pdf` : info.file_url;
+        const map = api.chunkMapPath(`${chunks.document_id}:${chunks.version}`);
+        const path = info.arxiv_id ? `/api/arxiv/${info.arxiv_id}/pdf` : info.file_url && map;
         const isPdf = Boolean(info.arxiv_id) || info.media_type === "application/pdf";
         return path && isPdf ? api.file(path) : null;
       })
@@ -54,7 +59,7 @@ function useOriginalPdf(chunks: DocumentChunks | null): string | null {
   return url;
 }
 
-export function ChunkPanel({ documentId, title, onClose }: Props) {
+export function ChunkPanel({ documentId, title, parts, onClose }: Props) {
   const [loaded, setLoaded] = useState<Loaded<DocumentChunks>>({ state: "loading" });
   const [query, setQuery] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -100,6 +105,9 @@ export function ChunkPanel({ documentId, title, onClose }: Props) {
   }, [shown]);
 
   const pages = new Set(data?.chunks.map((chunk) => chunk.page).filter(Boolean)).size;
+  // Pages still waiting for work that has no chunk to show yet.
+  const shownPages = new Set(groups.map((group) => String(group.page)));
+  const elsewhere = Object.entries(parts?.waiting ?? {}).filter(([page]) => !shownPages.has(page));
 
   return (
     <aside className="source-panel chunk-panel" aria-label={`Chunks of ${title}`}>
@@ -117,6 +125,16 @@ export function ChunkPanel({ documentId, title, onClose }: Props) {
             {data.chunks.length} chunks{pages ? ` from ${pages} pages` : ""} · version {data.version}. These are
             the exact pieces the assistant searches when you ask a question.
           </p>
+        )}
+        {parts && parts.pages > 0 && <p className="caption doc-parts">{describeParts(parts)}</p>}
+        {!needle && elsewhere.length > 0 && (
+          <ul className="caption chunk-waiting-list">
+            {elsewhere.map(([page, kinds]) => (
+              <li key={page}>
+                Page {page}: {pageWaiting(kinds)}
+              </li>
+            ))}
+          </ul>
         )}
 
         {data && data.chunks.length > 0 && (
@@ -152,7 +170,12 @@ export function ChunkPanel({ documentId, title, onClose }: Props) {
           {groups.map((group, position) => (
             <section key={`${group.page}-${position}`} className="chunk-group">
               <div className="chunk-page">
-                <span>{group.page ? `Page ${group.page}` : "Text"}</span>
+                <span>
+                  {group.page ? `Page ${group.page}` : "Text"}
+                  {group.page && pageWaiting(parts?.waiting[String(group.page)]) && (
+                    <span className="chunk-waiting"> · {pageWaiting(parts?.waiting[String(group.page)])}</span>
+                  )}
+                </span>
                 {pdfUrl && group.page && (
                   <a
                     className="link-button"
@@ -164,14 +187,36 @@ export function ChunkPanel({ documentId, title, onClose }: Props) {
                   </a>
                 )}
               </div>
-              {group.chunks.map((chunk) => (
-                <article key={chunk.index ?? chunk.text.slice(0, 40)} className="chunk-card">
-                  <span className="chunk-id">#{(chunk.index ?? 0) + 1}</span>
-                  <p className="chunk-text">
-                    <Highlighted text={chunk.text} query={needle} />
-                  </p>
-                </article>
-              ))}
+              {group.chunks.map((chunk) => {
+                const kind = chunk.type && chunk.type !== "text" ? chunk.type : null;
+                const index = chunk.index ?? 0;
+                return (
+                  <article
+                    key={chunk.index ?? chunk.text.slice(0, 40)}
+                    className={`chunk-card ${kind ? `chunk-${kind}` : ""}`}
+                  >
+                    <div className="chunk-meta">
+                      <span className="chunk-id">#{index + 1}</span>
+                      {kind && <span className="chunk-kind">{KIND_NAMES[kind]}</span>}
+                      {chunk.section && <span className="chunk-section">{chunk.section}</span>}
+                    </div>
+                    <p className="chunk-text">
+                      <Highlighted text={chunk.text} query={needle} />
+                    </p>
+                    {pdfUrl && chunk.page && (
+                      <a
+                        className="link-button"
+                        href={`${pdfUrl}#page=${chunk.page}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`Opens the PDF at page ${chunk.page}, where this chunk is highlighted as #${index + 1}`}
+                      >
+                        Show in PDF
+                      </a>
+                    )}
+                  </article>
+                );
+              })}
             </section>
           ))}
         </div>

@@ -123,9 +123,9 @@ def test_api_start_up_loads_the_models(monkeypatch):
 
 @pytest.mark.parametrize(
     ("queues", "expected"),
-    [({"cpu"}, ["embeddings"]), ({"io"}, ["guard"]), ({"cpu", "io"}, ["embeddings", "guard"])],
+    [({"cpu", "io"}, ["embeddings", "guard"]), ({"io"}, []), ({"vision"}, []), ({"ocr"}, [])],
 )
-def test_worker_loads_only_what_its_queues_use(monkeypatch, queues, expected):
+def test_only_the_cpu_worker_loads_models_at_start_up(monkeypatch, queues, expected):
     from backend import guardrails, worker
 
     loaded = []

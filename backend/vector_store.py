@@ -305,9 +305,10 @@ def index_version(
     document_title: str,
     source_type: str,
     ensure_owned: Callable[[], None],
-    on_progress: Callable[[int, int], None],
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
-    """Store a document version from its chunks and their embeddings.
+    """Add chunks of a document version with their embeddings: a version is
+    stored a page batch at a time, so this never removes earlier batches.
 
     Every document carries its original ``chunk_index``, so a repeated run
     writes the same point ids. ``ensure_owned`` runs before each request,
@@ -315,7 +316,6 @@ def index_version(
     """
     _ensure_collection()
     ensure_owned()
-    delete_document(session_id, document_id)
     points = _points(
         docs, vectors, session_id, document_id, document_title, source_type, NEVER_EXPIRES
     )
@@ -344,18 +344,28 @@ def list_chunks(session_id: str, document_id: str) -> list[dict[str, Any]]:
             scroll_filter=_document_filter(session_id, document_id),
             limit=256,
             offset=offset,
-            with_payload=["content", "page_number", "chunk_index"],
+            with_payload=[
+                "content", "page_number", "chunk_index", "content_type", "bbox", "boxes",
+                "section_title",
+            ],
             with_vectors=False,
         )
         chunks += [point.payload or {} for point in points]
         if offset is None:
             break
-    chunks.sort(key=lambda payload: payload.get("chunk_index") or 0)
+    # By page: pages read by OCR are numbered after the others.
+    chunks.sort(
+        key=lambda payload: (payload.get("page_number") or 0, payload.get("chunk_index") or 0)
+    )
     return [
         {
             "index": payload.get("chunk_index"),
             "page": payload.get("page_number"),
             "text": str(payload.get("content", "")),
+            "type": payload.get("content_type") or "text",
+            "box": payload.get("bbox"),
+            "boxes": payload.get("boxes"),
+            "section": payload.get("section_title"),
         }
         for payload in chunks[:MAX_LISTED_CHUNKS]
     ]
@@ -423,6 +433,14 @@ def _points(
             "source_url": source_url,
             # Lets an answer's source show the paper's ArXiv page and PDF.
             "arxiv_id": document.metadata.get("arxiv_id"),
+            # What the chunk is and where it sits on its page, for citations
+            # and for highlighting it in the PDF.
+            "content_type": document.metadata.get("content_type") or "text",
+            "bbox": document.metadata.get("bbox"),
+            "boxes": document.metadata.get("boxes"),  # of its blocks, for highlights
+            "section_title": document.metadata.get("section_title"),
+            "table_number": document.metadata.get("table_number"),
+            "figure_number": document.metadata.get("figure_number"),
             "expires_at": expires_at.isoformat(),
             SCANNED_AT_UPLOAD_KEY: is_prescanned(document),
         }

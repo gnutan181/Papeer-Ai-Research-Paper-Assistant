@@ -1,6 +1,12 @@
 """Celery application: receives messages from Redis and runs jobs.
 
-    celery -A backend.worker worker -Q cpu,io     (add --pool=solo on Windows)
+    celery -A backend.worker worker -Q cpu,io -n main@%h   (add --pool=solo on Windows)
+    celery -A backend.worker worker -Q vision -n vision@%h   charts and images
+    celery -A backend.worker worker -Q ocr -n ocr@%h       scanned pages, hard tables
+
+Keep the vision and ocr queues on workers of their own: a vision model takes
+seconds a figure and Docling about half a minute a page, and text uploads
+should not wait behind them.
 
 Messages are sent by backend/dispatcher.py and only name a job. They may be
 lost, late or repeated; backend/jobs/store.py decides what is still to do.
@@ -126,11 +132,14 @@ def erase(document_id: str, correlation_id: str) -> None:
         logger.info("Document erased")
 
 
+QUEUES = {Phase.PREPARE: "cpu", Phase.VISION: "vision", Phase.OCR: "ocr", Phase.PUBLISH: "io"}
+
+
 def publish(message: Message) -> None:
     """Send one outbox message. Raises when Redis does not take it."""
     if message.kind is OutboxKind.INGEST:
         task, arguments = run, [str(message.job_id), message.phase, message.correlation_id]
-        queue = "cpu" if message.phase == Phase.PREPARE else "io"
+        queue = QUEUES[Phase(message.phase)]
     elif message.kind is OutboxKind.CLEAN_VERSION:
         task, arguments, queue = clean, [str(message.job_id), message.correlation_id], "io"
     else:
@@ -167,8 +176,10 @@ def _start_warm_up(**_kwargs: object) -> None:
 
 
 def _warm_up(queues: frozenset[str]) -> None:
-    """Load only what this worker's queues use. Never raises: a job loads what
-    is missing and reports its own errors."""
+    """Load the models that make text searchable, where that happens: on the cpu
+    queue, which embeds and scans every document first. The vision and ocr
+    workers load them when they have work, to save memory. Never raises: a job
+    loads what is missing and reports its own errors."""
     try:
         from backend import guardrails
         from backend.embeddings.text_embeddings import embed_texts
@@ -177,7 +188,6 @@ def _warm_up(queues: frozenset[str]) -> None:
         settings = load_settings()
         if "cpu" in queues:
             embed_texts(["warm-up"])
-        if "io" in queues:
             guardrails.warm_up(settings)
         logger.info("Models ready")
     except Exception as exc:  # noqa: BLE001

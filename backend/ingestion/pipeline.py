@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -51,8 +52,10 @@ def ingest_upload(
     session_id: str,
     settings: Settings,
     asset_store: AssetStore | None = None,
+    ocr_pages: Collection[int] = (),
 ) -> IngestionResult:
-    """Validate first, then parse under a one-at-a-time ingestion lock."""
+    """Validate first, then parse under a one-at-a-time ingestion lock.
+    ``ocr_pages`` of a PDF are left for OCR to read later."""
     kind = validate_upload(filename, data, settings)
     filename = sanitize_filename(filename)
     document_id = stable_content_hash(data)
@@ -71,6 +74,7 @@ def ingest_upload(
                     session_id,
                     settings,
                     asset_store or make_asset_store(settings),
+                    skip_pages=ocr_pages,
                 )
                 return IngestionResult(elements, warnings, document_id)
             finally:

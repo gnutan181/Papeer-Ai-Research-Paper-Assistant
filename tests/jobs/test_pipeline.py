@@ -12,12 +12,14 @@ from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedR
 from backend import guardrails, providers, vector_store, worker
 from backend.db import Phase, Stage, Status
 from backend.ingestion.asset_store import LocalAssetStore
+from backend.ingestion.docling_parser import DoclingPages
 from backend.ingestion.validators import ValidationError
 from backend.jobs import pipeline
 from backend.jobs.artifacts import Artifacts
 from backend.jobs.errors import JobError
 from backend.jobs.runner import JobRun
 from backend.jobs.store import ORPHAN_FILE_SECONDS, SETTLE_SECONDS, JobStore
+from backend.vision.schemas import FigureAnalysis
 
 pytestmark = pytest.mark.integration
 LONG = b"\n\n".join(f"Paragraph {i}. ".encode() + b"words " * 150 for i in range(30))
@@ -77,15 +79,112 @@ def test_a_document_goes_through_every_stage(system, user):
     assert system.store.searchable(user) == {}
     system.step()
     assert system.job(job).phase == Phase.PUBLISH
-    assert system.store.searchable(user) == {}  # not before everything is stored
     system.settle()
     done = _completed(system, job)
     assert done.chunk_count > 10 and done.attempt_count == 1
     assert list(system.store.searchable(user).values()) == ["paper"]
     stages = [e.stage for e in system.store.events(job.id) if e.action == "stage"]
-    assert stages == [stage.value for stage in Stage]
+    batch = [Stage.EMBEDDING, Stage.INDEXING]
+    reading = [Stage.DOWNLOADING, Stage.PARSING, Stage.CHUNKING]
+    assert stages == [*reading, *batch, *batch, Stage.FINALIZING]  # two page batches
+    assert system.actions(job).count("opened") == 1
     assert system.stored("artifacts") == []  # checkpoints are gone
     assert len(system.stored("uploads")) == 1
+
+
+def test_a_new_document_is_searchable_from_its_first_page_batch(system, user, monkeypatch):
+    job = system.submit(user, LONG)
+    seen = []
+    original = vector_store.index_version
+
+    def index(docs, *args, **kwargs):
+        seen.append((len(docs), [*system.store.searchable(user)]))
+        return original(docs, *args, **kwargs)
+
+    monkeypatch.setattr(vector_store, "index_version", index)
+    system.settle()
+    version = f"{job.document_id}:1"
+    assert seen[0][1] == [] and seen[1][1] == [version]  # open while batch two is stored
+    assert seen[0][0] == pipeline.PAGE_BATCH * pipeline.UNPAGED_CHUNKS
+    _completed(system, job)
+
+
+def test_a_failed_job_is_no_longer_searchable(system, user, monkeypatch):
+    original = vector_store.index_version
+    calls = []
+
+    def fail_later(docs, *args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("the second batch fails")
+        return original(docs, *args, **kwargs)
+
+    monkeypatch.setattr(vector_store, "index_version", fail_later)
+    job = system.submit(user, LONG)
+    system.settle(skipping=200)
+    assert system.job(job).status == Status.DEAD_LETTERED
+    assert system.store.searchable(user) == {}
+    assert system.document(job).active_version is None
+
+
+def test_image_pages_are_read_on_the_ocr_queue(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    for number in range(1, 13):
+        page = pdf.new_page()
+        if number not in (3, 10):  # pages 3 and 10 are "scans": no text layer
+            page.insert_text((72, 72), f"Text page {number}. " + "words " * 40)
+    read = []
+
+    def ocr(_path, pages, _directory):
+        read.append(pages)
+        return DoclingPages({page: f"Scanned page {page} " + "ink " * 30 for page in pages})
+
+    monkeypatch.setattr(pipeline, "ocr_pages", ocr)
+    job = system.submit(user, pdf.tobytes(), "mixed.pdf")
+    system.step()  # prepare: the ten text pages, searchable already
+    assert system.job(job).phase == Phase.OCR
+    assert [*system.store.searchable(user)] == [f"{job.document_id}:1"]
+    system.dispatch()
+    assert system.redis[0].phase == Phase.OCR  # sent to the ocr queue
+    system.settle()
+    done = _completed(system, job)
+    assert read == [[3, 10]]
+    chunks = vector_store.list_chunks(str(user), f"{job.document_id}:1")
+    assert [chunk["page"] for chunk in chunks] == sorted(chunk["page"] for chunk in chunks)
+    assert {3, 10} <= {chunk["page"] for chunk in chunks}
+    assert done.warnings == []
+
+
+def test_a_failed_ocr_keeps_the_text_pages(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page().insert_text((72, 72), "A page with text. " + "words " * 40)
+    pdf.new_page()  # a scan
+
+    def broken(*_args):
+        raise RuntimeError("Docling crashed")
+
+    monkeypatch.setattr(pipeline, "ocr_pages", broken)
+    job = system.submit(user, pdf.tobytes(), "half.pdf")
+    system.settle()
+    done = _completed(system, job)
+    assert done.warnings == ["Scanned pages 2 could not be read."]
+
+
+def test_a_fully_scanned_pdf_without_readable_text_fails(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page()
+    monkeypatch.setattr(
+        pipeline, "ocr_pages", lambda _p, pages, _d: DoclingPages(dict.fromkeys(pages, ""))
+    )
+    job = system.submit(user, pdf.tobytes(), "blank.pdf")
+    system.settle()
+    assert system.job(job).error_code == "no_text"
 
 
 def test_repeated_messages_change_nothing(system, user):
@@ -185,8 +284,7 @@ def test_lost_or_damaged_checkpoints_are_made_again(system, user):
 def test_retry_after_is_respected_and_shared(system, user, monkeypatch):
     _fails(monkeypatch, vector_store, "index_version", _http_error(429, {"retry-after": "400"}))
     first, second = system.submit(user, b"one"), system.submit(uuid.uuid4(), b"two")
-    for _ in range(3):  # both prepared, then the first is told to wait
-        system.step()
+    system.step()  # the first is told to wait while storing its pages
     waiting = system.job(first)
     assert (waiting.status, waiting.error_code) == (Status.RETRYING, "rate_limited")
     delay = (waiting.next_retry_at - waiting.heartbeat_at).total_seconds()
@@ -220,8 +318,9 @@ def test_endless_transient_errors_reach_the_dead_letter_list_and_can_be_replayed
     providers.get_redis().flushdb()
     system.store.retry(None, job.id, "admin:someone")
     system.settle(skipping=100)
-    _completed(system, job)
-    assert system.embeddings.embedded == embedded  # it resumed from its checkpoint
+    done = _completed(system, job)
+    assert embedded < done.chunk_count  # batch two was never reached
+    assert system.embeddings.embedded == done.chunk_count  # none embedded twice
 
 
 def test_the_total_deadline_ends_a_job(system, user, monkeypatch, limits):
@@ -304,7 +403,7 @@ def test_a_partly_stored_document_is_noticed(system, user, monkeypatch):
     for _ in range(2):
         system.step()
     assert system.job(job).error_code == "index_incomplete"
-    assert system.store.searchable(user) == {}
+    assert system.job(job).phase == Phase.PREPARE  # every page is stored again
     providers.get_redis().flushdb()
     system.settle(skipping=100)
     _completed(system, job)
@@ -374,7 +473,6 @@ def test_pages_are_scanned_once_even_when_the_scan_is_interrupted(
         monkeypatch.setattr(Artifacts, "save_scan", original)
 
     monkeypatch.setattr(Artifacts, "save_scan", then_fail)
-    system.step()
     system.step()
     waiting = system.job(job)
     assert (waiting.error_code, waiting.error_message) == (
@@ -607,9 +705,12 @@ def test_progress_is_visible_while_running(system, user, monkeypatch):
     monkeypatch.setattr(JobRun, "progress", progress)
     job = system.submit(user, LONG)
     system.settle()
-    total = system.job(job).chunk_count
-    assert (Stage.EMBEDDING, total, total) in seen and (Stage.INDEXING, total, total) in seen
-    assert all(done <= total for _, done, _ in seen)
+    assert system.job(job).chunk_count
+    total = seen[0][2]  # pages (here, parts of the text)
+    assert seen[0] == (Stage.EMBEDDING, 0, total) and seen[-1] == (Stage.FINALIZING, total, total)
+    assert (Stage.INDEXING, pipeline.PAGE_BATCH, total) in seen  # after the first batch
+    done = [value for _, value, _ in seen]
+    assert done == sorted(done) and all(value <= total for value in done)
 
 
 def test_unknown_errors_stay_private(system, user, monkeypatch):
@@ -630,7 +731,6 @@ def test_jobs_errors_pass_through():
 def test_connection_resets_to_qdrant_check_ownership_again(system, user, monkeypatch):
     """The retry loop inside one batch must stop for a cancelled job, too."""
     job = system.submit(user)
-    system.step()
     monkeypatch.setattr(vector_store.time, "sleep", lambda _s: system.store.cancel(user, job.id))
     monkeypatch.setattr(vector_store, "_reset_client", lambda: None)
     calls = _fails(
@@ -638,3 +738,142 @@ def test_connection_resets_to_qdrant_check_ownership_again(system, user, monkeyp
     )
     system.step()
     assert len(calls) == 1 and system.job(job).status == Status.CANCELLED
+
+
+# ── Mixed PDFs: text, tables, figures ─────────────────────────────────────────
+
+
+def _mixed_pdf():
+    """One page: a heading and text, a ruled table, a chart, and an icon."""
+    import fitz
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((72, 60), "1 Introduction", fontsize=16, fontname="hebo")
+    for line in range(6):
+        page.insert_text((72, 90 + 14 * line), f"Body sentence {line} about results.", fontsize=10)
+    page.insert_text((72, 200), "Table 1: Scores of the models.", fontsize=10)
+    cells = [["Model", "BLEU", "Cost"], ["Base", "27.3", "3.3"], ["Big", "28.4", "23.0"]]
+    for row, values in enumerate(cells):
+        for column, text in enumerate(values):
+            rect = fitz.Rect(72 + 150 * column, 210 + 20 * row, 222 + 150 * column, 230 + 20 * row)
+            page.draw_rect(rect, color=(0, 0, 0), width=0.8)
+            page.insert_text((rect.x0 + 4, rect.y1 - 6), text, fontsize=9)
+    chart = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 300, 200), 0)
+    chart.set_rect(chart.irect, (40, 120, 200))
+    page.insert_image(fitz.Rect(72, 320, 372, 520), pixmap=chart)
+    page.insert_text((72, 540), "Figure 1: Accuracy grows with model size.", fontsize=10)
+    icon = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), 0)
+    page.insert_image(fitz.Rect(520, 20, 540, 40), pixmap=icon)  # too small to describe
+    return pdf.tobytes()
+
+
+def _chart(_image=None, _settings=None):
+    return FigureAnalysis(
+        asset_type="chart",
+        summary="Accuracy rises from 60% to 90% as models grow.",
+        visible_values=["60%", "90%"],
+    )
+
+
+def test_a_mixed_pdf_publishes_text_then_tables_then_figures(system, user, monkeypatch):
+    seen = []
+    monkeypatch.setattr(pipeline, "analyze_figure", lambda image, s: seen.append(image) or _chart())
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    version = f"{job.document_id}:1"
+    system.step()  # prepare: the text, then the ruled table
+    prepared = system.job(job)
+    assert prepared.phase == Phase.VISION
+    assert [*system.store.searchable(user)] == [version]  # questions work already
+    assert prepared.parts["waiting"] == {"1": ["figure"]}  # "1 chart still processing"
+    assert prepared.parts["ready"] == {"table": 1}
+    system.dispatch()
+    assert system.redis[0].phase == Phase.VISION  # the background queue
+    system.settle()
+    _completed(system, job)
+    assert len(seen) == 1 and seen[0].startswith(b"\x89PNG")  # the chart; not the icon or table
+    chunks = vector_store.list_chunks(str(user), version)
+    assert {chunk["type"] for chunk in chunks} == {"text", "table", "chart"}
+    table = next(chunk for chunk in chunks if chunk["type"] == "table")
+    assert "| Base | 27.3 | 3.3 |" in table["text"] and table["text"].startswith("Table 1 on page 1")
+    assert table["box"] == [72.0, 210.0, 522.0, 270.0]
+    chart = next(chunk for chunk in chunks if chunk["type"] == "chart")
+    assert chart["box"] == [72.0, 320.0, 372.0, 520.0]
+    assert "Caption: Figure 1: Accuracy grows" in chart["text"] and "90%" in chart["text"]
+    text = next(chunk for chunk in chunks if chunk["type"] == "text")
+    assert text["section"] == "1 Introduction" and len(text["box"]) == 4
+    parts = system.job(job).parts
+    assert parts["waiting"] == {} and parts["ready"] == {"table": 1, "chart": 1}
+
+
+def test_a_busy_vision_model_delays_only_the_figures(system, user, monkeypatch):
+    response = httpx.Response(
+        429, headers={"retry-after": "120"}, request=httpx.Request("POST", "https://groq")
+    )
+    monkeypatch.setattr(pipeline, "analyze_figure", _chart)
+    _fails(monkeypatch, pipeline, "analyze_figure", groq.RateLimitError("busy", response=response, body=None))
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.step()
+    system.step()  # the vision model is busy
+    waiting = system.job(job)
+    assert (waiting.status, waiting.error_code) == (Status.RETRYING, "rate_limited")
+    assert providers.paused_for("vision") > 60 and not providers.paused_for("groq", "qdrant")
+    assert system.store.searchable(user)  # the text still answers
+    other = system.submit(uuid.uuid4(), LONG)
+    system.settle()
+    _completed(system, other)  # other uploads are not held up
+    providers.get_redis().flushdb()
+    system.settle(skipping=200)
+    _completed(system, job)
+
+
+def test_a_figure_the_model_cannot_read_is_skipped(system, user, monkeypatch):
+    def unreadable(_image, _settings):
+        raise ValueError("not JSON")
+
+    monkeypatch.setattr(pipeline, "analyze_figure", unreadable)
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.settle()
+    done = _completed(system, job)
+    assert done.warnings == [pipeline.NOT_DESCRIBED]
+    assert done.attempt_count == 1
+
+
+def test_a_vision_model_that_stays_down_does_not_fail_the_document(
+    system, user, monkeypatch
+):
+    monkeypatch.setattr(pipeline, "analyze_figure", _chart)
+    _fails(monkeypatch, pipeline, "analyze_figure", ConnectionError("down"), times=99)
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.settle(skipping=2000)
+    done = _completed(system, job)
+    assert done.warnings == [pipeline.NOT_DESCRIBED]
+
+
+def test_hard_tables_are_read_by_docling_on_the_ocr_queue(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "Table 2: Results without ruled lines.", fontsize=10)
+    for row, text in enumerate(["Model    BLEU", "Base     27.3", "Big      28.4"]):
+        page.insert_text((72, 100 + 14 * row), text, fontsize=10)
+    box = [72.0, 90.0, 300.0, 140.0]
+    markdown = "Table 2: Results without ruled lines.\n\n| Model | BLEU |\n|---|---|\n| Big | 28.4 |"
+    read = []
+
+    def docling(_path, pages, _directory):
+        read.append(pages)
+        return DoclingPages({}, [{"page": 1, "box": box, "markdown": markdown}])
+
+    monkeypatch.setattr(pipeline, "ocr_pages", docling)
+    job = system.submit(user, pdf.tobytes(), "hard.pdf")
+    system.step()
+    assert system.job(job).phase == Phase.OCR
+    assert system.job(job).parts["waiting"] == {"1": ["tables"]}
+    system.settle()
+    _completed(system, job)
+    assert read == [[1]]
+    chunks = vector_store.list_chunks(str(user), f"{job.document_id}:1")
+    table = next(chunk for chunk in chunks if chunk["type"] == "table")
+    assert table["text"].startswith("Table 2 on page 1") and table["box"] == box

@@ -29,7 +29,13 @@ class RetrievalHit(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     def evidence_key(self) -> str:
-        """Stable page-level key shared by the legacy and multimodal schemas."""
+        """Stable page-level key shared by the legacy and multimodal schemas.
+        A table, chart or image is evidence of its own, beside its page's text."""
+        if self.content_type in {"table", "chart", "image", "figure", "diagram"}:
+            # Parts of one table share their parent: they are one piece of evidence.
+            if self.parent_id:
+                return f"{self.document_id or 'unknown'}:parent:{self.parent_id}"
+            return f"{self.document_id}:element:{self.element_id}"
         if self.document_id and self.page_number:
             return f"{self.document_id}:page:{self.page_number}"
         if self.parent_id:
