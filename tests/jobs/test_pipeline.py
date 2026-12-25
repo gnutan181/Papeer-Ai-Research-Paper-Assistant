@@ -1,5 +1,7 @@
 """Whole ingestions: success, crashes at every point, retries and cleanup."""
 
+import threading
+import time
 import uuid
 
 import groq
@@ -68,19 +70,18 @@ def test_the_second_phase_starts_without_waiting_for_the_dispatchers_next_look(
     monkeypatch.setattr(
         providers, "wake_dispatcher", lambda: due.append(system.store.seconds_until_work())
     )
-    system.submit(user)
+    _in_two_phases(system, user, monkeypatch)
     system.step()
-    # Called once, after the publish message was committed, so it is found.
+    # Called once, after the vision message was committed, so it is found.
     assert len(due) == 1 and due[0] <= 0
 
 
 def test_a_document_goes_through_every_stage(system, user):
     job = system.submit(user, LONG)
     assert system.store.searchable(user) == {}
-    system.step()
-    assert system.job(job).phase == Phase.PUBLISH
-    system.settle()
+    system.step()  # one message: nothing waits for another queue
     done = _completed(system, job)
+    system.settle()
     assert done.chunk_count > 10 and done.attempt_count == 1
     assert list(system.store.searchable(user).values()) == ["paper"]
     stages = [e.stage for e in system.store.events(job.id) if e.action == "stage"]
@@ -202,6 +203,15 @@ def test_repeated_messages_change_nothing(system, user):
 
 # ── Crashes ───────────────────────────────────────────────────────────────────
 
+
+def _in_two_phases(system, user, monkeypatch, **options):
+    """A PDF whose chart is left for the vision queue."""
+    monkeypatch.setattr(pipeline, "FIGURES_AHEAD", 0)
+    monkeypatch.setattr(pipeline, "analyze_figure", _chart)
+    data = _mixed_pdf() + b"%" + uuid.uuid4().hex.encode()
+    return system.submit(user, data, "mixed.pdf", **options)
+
+
 CRASHES = {
     "while downloading": (LocalAssetStore, "download", False),
     "while parsing": (pipeline, "ingest_upload", False),
@@ -216,9 +226,12 @@ CRASHES = {
 
 
 @pytest.mark.parametrize("point", CRASHES)
-def test_a_killed_worker_is_recovered(system, user, crash, point):
+def test_a_killed_worker_is_recovered(system, user, crash, point, monkeypatch):
     owner, name, after = CRASHES[point]
-    job = system.submit(user, LONG)
+    if name == "next_phase":  # text alone needs only one
+        job = _in_two_phases(system, user, monkeypatch)
+    else:
+        job = system.submit(user, LONG)
     crash(owner, name, after)
     killed = None
     for _ in range(2):
@@ -268,9 +281,9 @@ def test_a_failed_insert_does_not_embed_again(system, user, monkeypatch):
     assert embedded == system.embeddings.embedded == done.chunk_count
 
 
-def test_lost_or_damaged_checkpoints_are_made_again(system, user):
+def test_lost_or_damaged_checkpoints_are_made_again(system, user, monkeypatch):
     for damage in (lambda p: p.unlink(), lambda p: p.write_bytes(b"{broken")):
-        job = system.submit(user, LONG + uuid.uuid4().bytes.hex().encode())
+        job = _in_two_phases(system, user, monkeypatch)
         system.step()
         for path in system.files.root.glob("artifacts/**/*.*"):
             damage(path)
@@ -400,8 +413,7 @@ def test_a_partly_stored_document_is_noticed(system, user, monkeypatch):
 
     monkeypatch.setattr(vector_store, "index_version", loses_one)
     job = system.submit(user, LONG)
-    for _ in range(2):
-        system.step()
+    system.step()
     assert system.job(job).error_code == "index_incomplete"
     assert system.job(job).phase == Phase.PREPARE  # every page is stored again
     providers.get_redis().flushdb()
@@ -602,10 +614,10 @@ def _late(job):
     return Message(0, OutboxKind.INGEST, job.document_id, job.id, Phase.PREPARE, "late")
 
 
-def test_a_new_version_replaces_the_old_one_only_when_ready(system, user):
+def test_a_new_version_replaces_the_old_one_only_when_ready(system, user, monkeypatch):
     first = system.submit(user, LONG)
     system.settle()
-    second = system.submit(user, LONG + b" more", document_id=first.document_id)
+    second = _in_two_phases(system, user, monkeypatch, document_id=first.document_id)
     assert second.document_version == 2
     system.step()
     old_id = f"{first.document_id}:1"
@@ -768,7 +780,7 @@ def _mixed_pdf():
     return pdf.tobytes()
 
 
-def _chart(_image=None, _settings=None):
+def _chart(_image=None, _settings=None, wait=True):
     return FigureAnalysis(
         asset_type="chart",
         summary="Accuracy rises from 60% to 90% as models grow.",
@@ -777,8 +789,9 @@ def _chart(_image=None, _settings=None):
 
 
 def test_a_mixed_pdf_publishes_text_then_tables_then_figures(system, user, monkeypatch):
+    monkeypatch.setattr(pipeline, "FIGURES_AHEAD", 0)
     seen = []
-    monkeypatch.setattr(pipeline, "analyze_figure", lambda image, s: seen.append(image) or _chart())
+    monkeypatch.setattr(pipeline, "analyze_figure", lambda image, s, wait=True: seen.append(image) or _chart())
     job = system.submit(user, _mixed_pdf(), "mixed.pdf")
     version = f"{job.document_id}:1"
     system.step()  # prepare: the text, then the ruled table
@@ -807,6 +820,7 @@ def test_a_mixed_pdf_publishes_text_then_tables_then_figures(system, user, monke
 
 
 def test_a_busy_vision_model_delays_only_the_figures(system, user, monkeypatch):
+    monkeypatch.setattr(pipeline, "FIGURES_AHEAD", 0)
     response = httpx.Response(
         429, headers={"retry-after": "120"}, request=httpx.Request("POST", "https://groq")
     )
@@ -827,8 +841,96 @@ def test_a_busy_vision_model_delays_only_the_figures(system, user, monkeypatch):
     _completed(system, job)
 
 
+def _until(happened, monkeypatch, name):
+    """``pipeline.name`` first waits until the background thread got so far."""
+    real = getattr(pipeline, name)
+
+    def waiting(*args):
+        assert happened.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(pipeline, name, waiting)
+
+
+def test_figures_are_described_while_the_text_is_read(system, user, monkeypatch):
+    called = threading.Event()
+
+    def describe(_image, _settings, wait=True):
+        assert not wait  # the thread waits itself, so that it can be stopped
+        called.set()
+        return _chart()
+
+    monkeypatch.setattr(pipeline, "analyze_figure", describe)
+    _until(called, monkeypatch, "_read_tables")
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.step()  # the only phase
+    done = _completed(system, job)
+    assert done.parts["waiting"] == {} and done.parts["ready"] == {"table": 1, "chart": 1}
+    assert done.warnings == []
+
+
+def test_figures_are_described_while_docling_reads(system, user, monkeypatch):
+    called = threading.Event()
+    monkeypatch.setattr(pipeline, "FIGURES_AHEAD", 0)
+    monkeypatch.setattr(
+        pipeline, "analyze_figure", lambda *_args, **_options: called.set() or _chart()
+    )
+    monkeypatch.setattr(
+        pipeline, "ocr_pages", lambda *_args: DoclingPages({2: "Scanned words of page two."}, [])
+    )
+    import fitz
+
+    with fitz.open(stream=_mixed_pdf()) as pdf:
+        pdf.new_page()
+        data = pdf.tobytes()
+    job = system.submit(user, data, "mixed.pdf")
+    system.step()
+    assert system.job(job).phase == Phase.OCR  # before the figures: its text matters more
+    monkeypatch.setattr(pipeline, "FIGURES_AHEAD", 8)
+    _until(called, monkeypatch, "_read_scans")
+    system.step()
+    assert _completed(system, job).parts["ready"] == {"table": 1, "chart": 1}
+
+
+def test_a_figure_that_turns_out_to_be_a_table_is_not_described(system, user, monkeypatch):
+    called = threading.Event()
+    monkeypatch.setattr(
+        pipeline, "analyze_figure", lambda *_args, **_options: called.set() or _chart()
+    )
+    monkeypatch.setattr(pipeline, "drop_covered", lambda _figures, _tables: [])
+    _until(called, monkeypatch, "_read_tables")
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    system.step()
+    assert _completed(system, job).parts["ready"] == {"table": 1}
+
+
+def test_a_busy_vision_model_does_not_hold_up_the_text(system, user, monkeypatch):
+    """Told to wait for a minute, the thread stops when the text is done."""
+    called = threading.Event()
+    response = httpx.Response(
+        429, headers={"retry-after": "60"}, request=httpx.Request("POST", "https://groq")
+    )
+
+    def busy(_image, _settings, wait=True):
+        called.set()
+        raise groq.RateLimitError("busy", response=response, body=None)
+
+    monkeypatch.setattr(pipeline, "analyze_figure", busy)
+    _until(called, monkeypatch, "_read_tables")
+    job = system.submit(user, _mixed_pdf(), "mixed.pdf")
+    started = time.monotonic()
+    system.step()
+    assert time.monotonic() - started < 20
+    left = system.job(job)
+    assert (left.phase, left.status) == (Phase.VISION, Status.QUEUED)
+    assert not providers.paused_for("vision")
+    monkeypatch.setattr(pipeline, "analyze_figure", _chart)
+    system.settle()
+    assert _completed(system, job).parts["ready"] == {"table": 1, "chart": 1}
+
+
 def test_a_figure_the_model_cannot_read_is_skipped(system, user, monkeypatch):
-    def unreadable(_image, _settings):
+    def unreadable(_image, _settings, wait=True):
         raise ValueError("not JSON")
 
     monkeypatch.setattr(pipeline, "analyze_figure", unreadable)
