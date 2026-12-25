@@ -4,13 +4,15 @@ prepare (cpu queue):    read the text of every page that has a text layer
                         (PyMuPDF, milliseconds a page), chunk it by headings,
                         publish it; then find ruled tables (find_tables) and
                         publish them, one chunk per table with its header
-vision  (vision queue): crop each chart and image and have a vision model
-                        describe it; publish the descriptions
 ocr     (ocr queue):    Docling reads the pages without a text layer, and the
                         captioned tables that PyMuPDF could not read
-publish (io queue):     check that everything is stored, then complete
+vision  (vision queue): crop each chart and image that is left and have a
+                        vision model describe it; publish the descriptions
+publish:                check that everything is stored, then complete
 
-A phase runs only when it has work. Publishing a batch embeds its chunks while
+While prepare and ocr work, a thread already has figures described (see
+backend/jobs/figures.py). A phase runs only when it has work, and the last one
+also does publish. Publishing a batch embeds its chunks while
 the safety scan checks them, then stores both in Qdrant. The first stored
 batch makes a new document searchable, so questions work within seconds of an
 upload; tables, figures and scans follow. A new version of a document is
@@ -63,6 +65,7 @@ from backend.jobs.errors import (
     classify,
     permanent,
 )
+from backend.jobs.figures import FigureReader
 from backend.paper_loader import (
     load_arxiv,
     load_document,
@@ -73,12 +76,14 @@ from backend.paper_loader import (
 from backend.retrieval.multimodal_store import MultimodalStore
 from backend.tracing import in_this_context, trace
 from backend.vision.figure_analyzer import analyze_figure
+from backend.vision.schemas import FigureAnalysis
 
 logger = logging.getLogger(__name__)
 EMBED_BATCH = 32
 SCAN_BATCH = 4  # pages; a checkpoint follows each batch
 PAGE_BATCH = 8  # pages published together; the first batch opens a new document
 FIGURE_BATCH = 4  # figures described, then published, together
+FIGURES_AHEAD = 8  # cropped for the thread: more than the vision model's limit allows
 UNPAGED_CHUNKS = 3  # web pages and text files have no pages: chunks per "page"
 TEMP_PREFIX = "papeer-job-"
 ARXIV_PREFIX = "arxiv:"  # marks a source_ref that is a title or ArXiv id
@@ -146,20 +151,24 @@ def prepare(run: Run, settings: Settings) -> Phase:
                 else:
                     _load_remote(run, artifacts)
             content = _reload(run, artifacts)
-        _publish_pages(run, settings, store, artifacts, content)
-        while content.table_pages:
-            path = path or _fetch(run, store, directory)
-            content = _read_tables(run, settings, artifacts, content, path)
+        with _reading_figures(run, settings, content, path) as reader:
             _publish_pages(run, settings, store, artifacts, content)
+            while content.table_pages:
+                path = path or _fetch(run, store, directory)
+                content = _read_tables(run, settings, artifacts, content, path)
+                reader.keep(content.figures)
+                _publish_pages(run, settings, store, artifacts, content)
+        content = _add_figures(run, artifacts, content, reader.take())
+        _publish_pages(run, settings, store, artifacts, content)
     return _following(content)
 
 
 def _following(content: Content) -> Phase:
-    """The next phase with work: figures are quick, so they go before OCR."""
-    if content.figures:
-        return Phase.VISION
+    """The next phase with work. OCR first: figures are described meanwhile."""
     if content.ocr_pages or content.docling_pages:
         return Phase.OCR
+    if content.figures:
+        return Phase.VISION
     return Phase.PUBLISH
 
 
@@ -390,6 +399,70 @@ def describe(run: Run, settings: Settings) -> Phase:
     return _following(content)
 
 
+def _trace_figures(job: Job, figures: list[dict[str, Any]]) -> AbstractContextManager[Any]:
+    """In Langfuse: each figure's model, tokens and cost, under the user."""
+    return trace(
+        "describe-figures",
+        user_id=str(job.user_id),
+        metadata={
+            "document_id": str(job.document_id),
+            "version": str(job.document_version),
+            "job_id": str(job.id),
+        },
+        input={"figures": [{"page": f["page"], "caption": f.get("caption")} for f in figures]},
+    )
+
+
+def _reading_figures(
+    run: Run, settings: Settings, content: Content, path: Path | None
+) -> FigureReader:
+    """Has figures described in the background, for a phase with other work."""
+    import pymupdf
+
+    # A drawing without a caption may be a ruled table, which is known only
+    # after the tables are read. It goes last, so its description is not wasted.
+    figures = sorted(
+        content.figures, key=lambda f: not (f.get("number") or f.get("kind") == "image")
+    )[:FIGURES_AHEAD]
+    images: list[bytes] = []
+    if figures and path:
+        with pymupdf.open(path) as doc:  # here: PyMuPDF is not for several threads
+            images = [crop(doc[figure["page"] - 1], figure["box"]) for figure in figures]
+    return FigureReader(
+        list(zip(figures, images, strict=False)),
+        lambda image: analyze_figure(image, settings, wait=False),
+        lambda: _trace_figures(run.job, figures),
+    )
+
+
+def _add_figures(
+    run: Run,
+    artifacts: Artifacts,
+    content: Content,
+    readings: list[tuple[dict[str, Any], FigureAnalysis | None]],
+) -> Content:
+    """Save what the background thread read as chunks, still to be published."""
+    if not readings:
+        return content
+    title = content.title or Path(run.job.source_ref).stem
+    chunks = [figure_chunk(figure, analysis, title) for figure, analysis in readings if analysis]
+    done = [figure for figure, _ in readings]
+    warnings = list(content.warnings)
+    if len(chunks) < len(readings) and NOT_DESCRIBED not in warnings:
+        warnings.append(NOT_DESCRIBED)
+    with run.stage(Stage.CHUNKING):
+        _number(chunks, start=_next_index(content))
+        run.ensure_owned()
+        with run.provider("storage"):
+            artifacts.update_content(
+                content,
+                chunks=content.chunks + chunks,
+                warnings=warnings,
+                figures=[figure for figure in content.figures if figure not in done],
+            )
+    return _reload(run, artifacts)
+
+
 def _describe_figures(
     run: Run, settings: Settings, artifacts: Artifacts, content: Content, path: Path
 ) -> Content:
@@ -399,21 +472,10 @@ def _describe_figures(
     title = content.title or Path(run.job.source_ref).stem
     chunks: list[Document] = []
     failed = False
-    job = run.job
     with (
         run.stage(Stage.DESCRIBING),
         pymupdf.open(path) as doc,
-        # In Langfuse: each figure's model, tokens and cost, under the user.
-        trace(
-            "describe-figures",
-            user_id=str(job.user_id),
-            metadata={
-                "document_id": str(job.document_id),
-                "version": str(job.document_version),
-                "job_id": str(job.id),
-            },
-            input={"figures": [{"page": f["page"], "caption": f.get("caption")} for f in batch]},
-        ) as traced,
+        _trace_figures(run.job, batch) as traced,
     ):
         with run.provider("storage"):
             indexed = artifacts.load_indexed()
@@ -478,12 +540,14 @@ def recognise(run: Run, settings: Settings) -> Phase:
     if content.ocr_pages or content.docling_pages:
         with _workspace() as directory:
             path = _fetch(run, store, directory)
-            while content.ocr_pages:
-                content = _read_scans(run, artifacts, content, path, directory)
-                _publish_pages(run, settings, store, artifacts, content)
-            while content.docling_pages:
-                content = _read_hard_tables(run, artifacts, content, path, directory)
-                _publish_pages(run, settings, store, artifacts, content)
+            with _reading_figures(run, settings, content, path) as reader:
+                while content.ocr_pages or content.docling_pages:
+                    read = _read_scans if content.ocr_pages else _read_hard_tables
+                    content = read(run, artifacts, content, path, directory)
+                    if not (content.ocr_pages or content.docling_pages):
+                        reader.stop()
+                    content = _add_figures(run, artifacts, content, reader.take())
+                    _publish_pages(run, settings, store, artifacts, content)
     return _following(content)
 
 

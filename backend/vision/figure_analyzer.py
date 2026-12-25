@@ -19,14 +19,18 @@ def _tokens(response: object) -> tuple[int, int]:
 
 
 def analyze_figure(
-    image: bytes, settings: Settings, client: object | None = None
+    image: bytes, settings: Settings, client: object | None = None, wait: bool = True
 ) -> FigureAnalysis:
+    """``wait=False`` raises at once when Groq asks to slow down, so that the
+    caller can wait in its own way."""
     if not settings.enable_vision:
         raise RuntimeError("Vision analysis is disabled.")
     if client is None:
         from groq import Groq
 
-        client = Groq(api_key=settings.groq_api_key, timeout=30)
+        client = Groq(
+            api_key=settings.groq_api_key, timeout=30, max_retries=2 if wait else 0
+        )
     encoded = base64.b64encode(image).decode("ascii")
     # Langfuse gets the prompt and the image's size, not the image: it is part
     # of the user's document.
