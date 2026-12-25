@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { THEME_SCRIPT } from "@/lib/theme";
+import "katex/dist/katex.min.css"; // formulas in answers
 import "./globals.css";
 
 export const metadata: Metadata = {

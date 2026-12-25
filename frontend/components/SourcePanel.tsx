@@ -90,8 +90,11 @@ export function SourcePanel({ sources, activeId, onSelect, onClose }: Props) {
 
   const known = info.state === "ready" ? info.value : null;
   const arxivId = source?.arxiv_id ?? known?.arxiv_id ?? null;
-  const filePath = arxivId ? `/api/arxiv/${arxivId}/pdf` : (known?.file_url ?? null);
   const isPdf = Boolean(arxivId) || known?.media_type === "application/pdf";
+  const original = arxivId ? `/api/arxiv/${arxivId}/pdf` : (known?.file_url ?? null);
+  // A PDF opens with the passage the answer used highlighted on its page.
+  const highlighted = isPdf && source ? api.passagePdfPath(source, arxivId) : null;
+  const filePath = highlighted ?? original;
   const webUrl = isWebLink(source?.url) ? source.url : isWebLink(known?.web_url) ? known.web_url : null;
 
   // An ArXiv paper's title, authors and abstract.
@@ -222,11 +225,16 @@ export function SourcePanel({ sources, activeId, onSelect, onClose }: Props) {
           )}
         </div>
 
-        <h4>Passage used in the answer</h4>
-        {source.excerpt ? (
-          <blockquote className="source-excerpt">{source.excerpt}</blockquote>
-        ) : (
-          <p className="caption">No passage was kept for this source.</p>
+        {/* With a PDF, the passage is shown highlighted in it, below. */}
+        {!(highlighted && preview?.state !== "failed") && (
+          <>
+            <h4>Passage used in the answer</h4>
+            {source.excerpt ? (
+              <blockquote className="source-excerpt">{source.excerpt}</blockquote>
+            ) : (
+              <p className="caption">No passage was kept for this source.</p>
+            )}
+          </>
         )}
 
         {info.state === "failed" && (
@@ -240,7 +248,13 @@ export function SourcePanel({ sources, activeId, onSelect, onClose }: Props) {
 
         {filePath && (
           <>
-            <h4>{isPdf ? "Original" : "Original file"}</h4>
+            <h4>
+              {highlighted
+                ? `Passage used in the answer, highlighted on page ${page}`
+                : isPdf
+                  ? "Original"
+                  : "Original file"}
+            </h4>
             {preview?.state === "loading" && <p className="caption">Loading the preview…</p>}
             {preview?.state === "failed" && (
               <p className="notice notice-warning">

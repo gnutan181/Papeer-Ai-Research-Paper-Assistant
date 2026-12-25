@@ -266,6 +266,15 @@ def test_prompt_guard_settings_are_read_from_the_environment(monkeypatch):
         load_settings()
 
 
+def test_the_local_prompt_guard_is_the_default(monkeypatch):
+    from backend.config import Settings, load_settings
+
+    monkeypatch.setattr("backend.config.load_dotenv", lambda: None)
+    monkeypatch.delenv("PROMPT_GUARD_BACKEND", raising=False)
+    assert load_settings().prompt_guard_backend == "local"  # no request limit
+    assert Settings("g", "https://q.example.test", "q", "t").prompt_guard_backend == "local"
+
+
 # ── 3. Fewer main-model requests per question ─────────────────────────────────
 
 

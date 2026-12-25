@@ -342,7 +342,7 @@ def warm_up(settings: Settings) -> None:
     except Exception as exc:  # noqa: BLE001 - the checks themselves fail closed
         logger.warning(
             "Local Prompt Guard did not load (%s), so uploads and questions will be "
-            "refused. Accept the licence at https://huggingface.co/%s and set HF_TOKEN.",
+            "refused. Accept the licence at https://huggingface.co/%s, then run "hf auth login" or set HF_TOKEN.",
             type(exc).__name__,
             settings.prompt_guard_local_model,
         )

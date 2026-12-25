@@ -56,8 +56,12 @@ def test_each_source_says_where_it_came_from():
         "url": None,
         "document_id": "doc-1:1",
         "arxiv_id": "1706.03762",
+        "content_type": None,
+        "box": None,
+        "boxes": None,
         "excerpt": "Self-attention relates positions.",
     }
+
     assert (second["id"], second["url"], second["excerpt"], second["arxiv_id"]) == (
         "S2",
         "https://example.com/post",
@@ -269,3 +273,15 @@ def test_it_falls_back_to_general_knowledge_when_the_paper_does_not_cover_it(mon
 def test_without_papers_a_general_question_is_answered_directly(monkeypatch):
     result, calls, searched = _graph_with(monkeypatch, relevant=True, papers="(none)")
     assert (calls, searched, result["sources"]) == (["router", "answer"], [], [])
+
+
+def test_a_table_source_says_what_it_is_and_where():
+    table = _paper(content_type="table", bbox=[108.0, 130.0, 509.0, 384.0])
+    entry = rag_graph.source_entries([table])[0]
+    assert (entry["content_type"], entry["box"]) == ("table", [108.0, 130.0, 509.0, 384.0])
+    assert entry["boxes"] == [[108.0, 130.0, 509.0, 384.0]]  # one box: the table
+    two_columns = _paper(bbox=[50, 600, 560, 760], boxes=[[50, 600, 300, 760], [310, 60, 560, 200]])
+    assert rag_graph.source_entries([two_columns])[0]["boxes"] == [[50, 600, 300, 760], [310, 60, 560, 200]]
+    odd = _paper(content_type="script", bbox=["1", 2, 3, 4])
+    odd_entry = rag_graph.source_entries([odd])[0]
+    assert (odd_entry["content_type"], odd_entry["box"]) == (None, None)  # unknown, or not numbers

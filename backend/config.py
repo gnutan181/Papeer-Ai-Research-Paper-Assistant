@@ -29,7 +29,7 @@ def _threshold(value: str) -> float:
 
 
 def _prompt_guard_backend(value: str) -> str:
-    backend = value.strip().lower() or "groq"
+    backend = value.strip().lower() or "local"
     if backend not in {"groq", "local"}:
         raise ValueError("PROMPT_GUARD_BACKEND must be groq or local.")
     return backend
@@ -62,6 +62,9 @@ class Settings:
     r2_public_base_url: str = ""
     enable_ocr: bool = True
     enable_vision: bool = True
+    # Describes charts and images at upload. Groq retires models: when this
+    # one goes, set VISION_MODEL (see console.groq.com/docs/vision).
+    vision_model: str = "qwen/qwen3.8-27b"
     enable_image_embeddings: bool = True
     enable_audio_input: bool = True
     max_file_size_mb: int = 20
@@ -75,9 +78,10 @@ class Settings:
     guardrail_timeout_seconds: float = 10.0
     prompt_guard_model: str = "meta-llama/llama-prompt-guard-2-86m"
     safety_guard_model: str = "openai/gpt-oss-safeguard-20b"
-    # "groq" calls Prompt Guard 2 on Groq; "local" runs it in-process with
-    # transformers, which has no request limit.
-    prompt_guard_backend: str = "groq"
+    # "local" (the default) runs Prompt Guard 2 in-process with transformers:
+    # no request limit, so uploads and questions never wait for a quota.
+    # "groq" calls it on Groq, at most prompt_guard_rpm requests a minute.
+    prompt_guard_backend: str = "local"
     prompt_guard_local_model: str = "meta-llama/Llama-Prompt-Guard-2-86M"
     # Requests per minute this process may send to each Groq guard model;
     # 0 means no client-side limit. load_settings() defaults Prompt Guard to 10.
@@ -160,6 +164,7 @@ def load_settings() -> Settings:
             r2_public_base_url=os.getenv("R2_PUBLIC_BASE_URL", "").strip(),
             enable_ocr=_flag(os.getenv("ENABLE_OCR"), True),
             enable_vision=_flag(os.getenv("ENABLE_VISION"), True),
+            vision_model=os.getenv("VISION_MODEL", "qwen/qwen3.8-27b").strip(),
             enable_image_embeddings=_flag(os.getenv("ENABLE_IMAGE_EMBEDDINGS"), True),
             enable_audio_input=_flag(os.getenv("ENABLE_AUDIO_INPUT"), True),
             max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", "20")),
@@ -182,7 +187,7 @@ def load_settings() -> Settings:
                 "SAFETY_GUARD_MODEL", "openai/gpt-oss-safeguard-20b"
             ).strip(),
             prompt_guard_backend=_prompt_guard_backend(
-                os.getenv("PROMPT_GUARD_BACKEND", "groq")
+                os.getenv("PROMPT_GUARD_BACKEND", "local")
             ),
             prompt_guard_local_model=os.getenv(
                 "PROMPT_GUARD_LOCAL_MODEL", "meta-llama/Llama-Prompt-Guard-2-86M"

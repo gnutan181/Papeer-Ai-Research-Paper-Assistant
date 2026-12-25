@@ -43,6 +43,7 @@ class Status(enum.StrEnum):
 class Stage(enum.StrEnum):
     DOWNLOADING = "DOWNLOADING"
     PARSING = "PARSING"
+    DESCRIBING = "DESCRIBING"  # a vision model reads the charts and images
     CHUNKING = "CHUNKING"
     EMBEDDING = "EMBEDDING"
     INDEXING = "INDEXING"
@@ -52,8 +53,10 @@ class Stage(enum.StrEnum):
 class Phase(enum.StrEnum):
     """Which queue runs the next part of a job."""
 
-    PREPARE = "prepare"  # CPU: download, parse, chunk, embed
-    PUBLISH = "publish"  # providers: scan, index, finalize
+    PREPARE = "prepare"  # CPU: text pages, then ruled tables, published in batches
+    VISION = "vision"  # a vision model describes the charts and images
+    OCR = "ocr"  # Docling: pages without a text layer, and hard tables
+    PUBLISH = "publish"  # check that everything is stored, finalize
 
 
 class SourceType(enum.StrEnum):
@@ -132,7 +135,9 @@ class Document(Base):
     source_type: Mapped[str] = mapped_column(String(16))
     fingerprint: Mapped[str] = mapped_column(String(64))  # of the latest version
     latest_version: Mapped[int] = mapped_column(default=1)
-    active_version: Mapped[int | None]  # the only version questions may search
+    # The only version questions may search. A first version becomes active
+    # when its first page batch is stored, before its job has finished.
+    active_version: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     deleted_at: Mapped[datetime | None]
 
@@ -181,6 +186,8 @@ class Job(Base):
     stage: Mapped[str | None] = mapped_column(String(16))
     progress_done: Mapped[int | None]
     progress_total: Mapped[int | None]
+    # What is ready and what each page still waits for (pipeline.status()).
+    parts: Mapped[dict | None] = mapped_column(JSONB)
     # Attempts: of the job, and of the stage it is in
     attempt_count: Mapped[int] = mapped_column(default=0)
     max_attempts: Mapped[int]

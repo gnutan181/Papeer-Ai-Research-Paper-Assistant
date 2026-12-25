@@ -25,6 +25,12 @@ export type Source = {
   document_id: string | null;
   arxiv_id: string | null;
   excerpt: string;
+  /** What was cited: text, a table, a chart or an image. */
+  content_type?: ChunkType | null;
+  /** Where it sits on its page: [left, top, right, bottom] in PDF points. */
+  box?: number[] | null;
+  /** The boxes of its blocks, highlighted in the PDF beside the answer. */
+  boxes?: number[][] | null;
 };
 
 /** What the API knows about the document behind a source. */
@@ -39,8 +45,19 @@ export type SourceDocument = {
   arxiv_id: string | null;
 };
 
+export type ChunkType = "text" | "table" | "chart" | "image";
+
 /** One piece a document was split into for search, and where it came from. */
-export type Chunk = { index: number | null; page: number | null; text: string };
+export type Chunk = {
+  index: number | null;
+  page: number | null;
+  text: string;
+  type?: ChunkType;
+  /** [left, top, right, bottom] in PDF points: the region it covers. */
+  box?: number[] | null;
+  /** The heading it is under. */
+  section?: string | null;
+};
 
 export type DocumentChunks = {
   document_id: string;
@@ -80,6 +97,7 @@ export type Status =
 export type Stage =
   | "DOWNLOADING"
   | "PARSING"
+  | "DESCRIBING"
   | "CHUNKING"
   | "EMBEDDING"
   | "INDEXING"
@@ -91,8 +109,52 @@ export type Job = {
   current_stage: Stage | null;
   /** Real units of the current stage, when it has any. */
   progress: { done: number; total: number } | null;
+  /** What is ready, and what each page still waits for. */
+  parts?: Parts | null;
   error_message: string | null;
 };
+
+/** Kinds of work a page may still wait for: "text", "scan" (OCR),
+ *  "tables", and one "figure" per chart or image. */
+export type Parts = {
+  pages: number;
+  text_ready: number;
+  ready: Partial<Record<"table" | "chart" | "image", number>>;
+  waiting: Record<string, string[]>;
+};
+
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+/** "Text ready · 2 tables · 3 figures still processing", for the list. */
+export function describeParts(parts: Parts): string {
+  const kinds = Object.values(parts.waiting).flat();
+  const count = (kind: string) => kinds.filter((value) => value === kind).length;
+  const said = [
+    parts.text_ready >= parts.pages
+      ? "Text ready"
+      : `Text ${parts.text_ready}/${parts.pages} pages`,
+  ];
+  const tables = parts.ready.table ?? 0;
+  const figures = (parts.ready.chart ?? 0) + (parts.ready.image ?? 0);
+  if (tables) said.push(plural(tables, "table"));
+  if (figures) said.push(plural(figures, "figure"));
+  if (count("figure")) said.push(`${plural(count("figure"), "figure")} still processing`);
+  if (count("scan")) said.push(`${plural(count("scan"), "scanned page")} still processing`);
+  if (count("tables")) said.push("looking for tables");
+  return said.join(" · ");
+}
+
+/** What one page still waits for, or null when it is complete. */
+export function pageWaiting(kinds: string[] | undefined): string | null {
+  if (!kinds?.length) return null;
+  const figures = kinds.filter((kind) => kind === "figure").length;
+  const said = [];
+  if (kinds.includes("scan")) said.push("scanned page being read");
+  else if (kinds.includes("text")) said.push("text being added");
+  if (kinds.includes("tables")) said.push("tables being read");
+  if (figures) said.push(`${plural(figures, "figure")} still processing`);
+  return said.join(", ");
+}
 
 export type Document = {
   document_id: string;
@@ -252,6 +314,32 @@ export const api = {
     return request<SourceDocument>(
       `/api/documents/${encodeURIComponent(id)}/versions/${version}/source`,
     );
+  },
+
+  /** An uploaded PDF with every chunk highlighted and numbered as in the
+   *  chunk list; the document id is "<document id>:<version>". */
+  chunkMapPath(documentId: string): string | null {
+    const split = documentId.lastIndexOf(":");
+    const version = documentId.slice(split + 1);
+    if (split < 1 || !/^\d+$/.test(version)) return null;
+    return `/api/documents/${encodeURIComponent(documentId.slice(0, split))}/versions/${version}/highlighted`;
+  },
+
+  /** The PDF behind a source, with the passage the answer used highlighted:
+   *  by its boxes when they are known, else by its words. */
+  passagePdfPath(source: Source, arxivId: string | null): string | null {
+    if (!source.page) return null;
+    const query = new URLSearchParams({ page: String(source.page) });
+    const boxes = source.boxes ?? (source.box ? [source.box] : null);
+    if (boxes?.length) query.set("boxes", boxes.map((box) => box.map((v) => v.toFixed(1)).join(",")).join(";"));
+    else if (source.excerpt) query.set("quote", source.excerpt.slice(0, 1600));
+    if (arxivId) {
+      query.delete("boxes");
+      if (source.excerpt) query.set("quote", source.excerpt.slice(0, 1600));
+      return `/api/arxiv/${encodeURIComponent(arxivId)}/pdf?${query}`;
+    }
+    const base = source.document_id ? api.chunkMapPath(source.document_id) : null;
+    return base ? `${base}?${query}` : null;
   },
 
   arxivPaper: (arxivId: string) =>

@@ -54,6 +54,8 @@ class RetryPolicy:
 POLICIES: dict[Stage | None, RetryPolicy] = {
     Stage.DOWNLOADING: RetryPolicy(5, 10),
     Stage.PARSING: RetryPolicy(2, 30),
+    # Vision models are rate limited: wait for them, then give up on figures.
+    Stage.DESCRIBING: RetryPolicy(6, 30),
     Stage.CHUNKING: RetryPolicy(2, 30),
     Stage.EMBEDDING: RetryPolicy(3, 30),
     Stage.INDEXING: RetryPolicy(6, 20),

@@ -322,6 +322,8 @@ class JobStore:
     def cancel(self, user_id: uuid.UUID, job_id: uuid.UUID) -> Job:
         """Cancel an unfinished job. Repeating it is fine."""
         with self._sessions.begin() as db:
+            # Document before job, the lock order: cancelling may close it.
+            self._lock_document(db, user_id, self._job(db, user_id, job_id).document_id)
             job = self._job(db, user_id, job_id, lock=True)
             if job.status == Status.CANCELLED:
                 return job
@@ -463,6 +465,28 @@ class JobStore:
             self._send_ingest(db, job, phase)
             return True
 
+    def open_early(self, job: Job) -> bool:
+        """Let questions search a first version while its later pages are still
+        being processed. A document that already has a searchable version keeps
+        it until the new one is complete. False when this run no longer owns
+        the job."""
+        with self._sessions.begin() as db:
+            document = db.scalar(
+                select(Document)
+                .where(
+                    Document.id == job.document_id,
+                    Document.deleted_at.is_(None),
+                    Document.latest_version == job.document_version,
+                )
+                .with_for_update()
+            )
+            if document is None or not db.scalar(select(exists().where(*_owned(job)))):
+                return False
+            if document.active_version is None:
+                document.active_version = job.document_version
+                self._event(db, job, "worker", "opened")
+            return True
+
     def complete(
         self, job: Job, chunk_count: int, warnings: list[str], title: str | None
     ) -> bool:
@@ -496,7 +520,7 @@ class JobStore:
                 document.title = title[:500]
             self._event(db, job, "worker", "completed", detail={"chunks": chunk_count})
             self._send_clean(db, job)  # the artifacts are no longer needed
-            if previous is not None:
+            if previous not in (None, job.document_version):  # not opened early
                 old = db.scalar(
                     select(Job).where(
                         Job.document_id == document.id, Job.document_version == previous
@@ -515,6 +539,9 @@ class JobStore:
 
     def _finish_badly(self, job: Job, status: Status, failure: Failure) -> bool:
         with self._sessions.begin() as db:
+            db.execute(  # document before job, the lock order
+                select(Document.id).where(Document.id == job.document_id).with_for_update()
+            )
             if not self._release(
                 db,
                 job,
@@ -534,6 +561,7 @@ class JobStore:
                 error_code=failure.code,
                 detail=failure.detail,
             )
+            self._close_early(db, job)
             return True
 
     def retry_later(
@@ -1029,8 +1057,23 @@ class JobStore:
         job.completed_at = func.now()
         job.error_code, job.error_message = reason, None
         self._event(db, job, actor, "cancelled", error_code=reason)
+        self._close_early(db, job)
         self._send_clean(db, job, delay=SETTLE_SECONDS if running else 0)
         return running
+
+    @staticmethod
+    def _close_early(db: Session, job: Job) -> None:
+        """An unfinished version opened early stops being searchable when its
+        job ends without completing. The caller holds the document's lock."""
+        db.execute(
+            update(Document)
+            .where(
+                Document.id == job.document_id,
+                Document.active_version == job.document_version,
+            )
+            .values(active_version=None)
+            .execution_options(synchronize_session=False)
+        )
 
     @staticmethod
     def _release(db: Session, job: Job, **values: object) -> bool:

@@ -7,12 +7,27 @@ For whoever runs Papeer. The design is in [JOBS.md](JOBS.md).
 | Process | Command | How many |
 |---|---|---|
 | API | the image's default command | 1 or more |
-| Worker, CPU work | `celery -A backend.worker worker -Q cpu --concurrency=1` | by load; about 4 GB of memory each |
-| Worker, provider work | `celery -A backend.worker worker -Q io --concurrency=2` | 1 or more |
+| Worker, CPU work | `celery -A backend.worker worker -Q cpu -n cpu@%h --concurrency=1` | by load; about 4 GB of memory each |
+| Worker, charts and images | `celery -A backend.worker worker -Q vision -n vision@%h --concurrency=2` | 1 or more; waits on the vision model, so little CPU |
+| Worker, OCR and hard tables | `celery -A backend.worker worker -Q ocr -n ocr@%h --concurrency=1` | 1 or more; about 4 GB each; PDFs with scanned pages or unruled tables use it |
+| Worker, provider work | `celery -A backend.worker worker -Q io -n io@%h --concurrency=2` | 1 or more |
 | Dispatcher | `python -m backend.dispatcher` | 1; a second is safe and stands by |
 | Web UI | `frontend/` on Vercel or any Node.js host | |
 
-A small deployment can run one worker with `-Q cpu,io --concurrency=1`.
+A small deployment can run three workers: `-Q cpu,io`, `-Q vision` and
+`-Q ocr`, each with `--concurrency=1`. Without a worker on `vision` or `ocr`,
+a PDF with figures, scans or unruled tables stays searchable from its text
+but never finishes.
+
+Figures are described by `VISION_MODEL` on Groq (default `qwen/qwen3.8-27b`),
+one request per figure, at most `MAX_FIGURES_PER_DOCUMENT` (30) a document.
+Groq retires models: when the model is gone, figures are skipped with a
+warning; set `VISION_MODEL` to a current one from console.groq.com/docs/vision.
+
+The safety scan runs Llama Prompt Guard 2 in-process by default. Its Hugging
+Face repository is gated: accept Meta's licence on the model page, then give
+the workers and the API a `HF_TOKEN`, or run `hf auth login` once where the
+models are cached. Until then every check fails closed.
 
 ## Deploying
 
