@@ -119,3 +119,41 @@ def test_api_start_up_loads_the_models(monkeypatch):
     asyncio.run(run())
     assert done.wait(5)
     assert ("models", settings) in started
+
+
+@pytest.mark.parametrize(
+    ("queues", "expected"),
+    [({"cpu"}, ["embeddings"]), ({"io"}, ["guard"]), ({"cpu", "io"}, ["embeddings", "guard"])],
+)
+def test_worker_loads_only_what_its_queues_use(monkeypatch, queues, expected):
+    from backend import guardrails, worker
+
+    loaded = []
+    monkeypatch.setattr(worker, "load_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr(text_embeddings, "embed_texts", lambda _t: loaded.append("embeddings"))
+    monkeypatch.setattr(guardrails, "warm_up", lambda _s: loaded.append("guard"))
+
+    worker._warm_up(frozenset(queues))
+    assert loaded == expected
+
+
+def test_worker_warm_up_never_raises(monkeypatch, caplog):
+    from backend import worker
+
+    def fail():
+        raise OSError("no settings")
+
+    monkeypatch.setattr(worker, "load_settings", fail)
+    worker._warm_up(frozenset({"cpu", "io"}))
+    assert "Models did not load yet (OSError)" in caplog.text
+
+
+def test_starting_a_worker_process_warms_it_up(monkeypatch):
+    from celery import signals
+
+    from backend import worker
+
+    started = threading.Event()
+    monkeypatch.setattr(worker, "_warm_up", lambda _queues: started.set())
+    signals.worker_process_init.send(sender=None)
+    assert started.wait(5)

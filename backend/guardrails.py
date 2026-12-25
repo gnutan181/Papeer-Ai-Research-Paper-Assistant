@@ -331,7 +331,8 @@ def warm_up(settings: Settings) -> None:
         if settings.prompt_guard_rpm:
             logger.warning(
                 "Prompt Guard runs on Groq at %d requests a minute, so every "
-                "scanned source can wait %.0f s. Set PROMPT_GUARD_BACKEND=local.",
+                "scanned source can wait %.0f s and a paper takes minutes to "
+                "become ready. Set PROMPT_GUARD_BACKEND=local.",
                 settings.prompt_guard_rpm,
                 60 / settings.prompt_guard_rpm,
             )
@@ -339,7 +340,12 @@ def warm_up(settings: Settings) -> None:
     try:
         _local_prompt_guard(settings.prompt_guard_local_model).warm_up()
     except Exception as exc:  # noqa: BLE001 - the checks themselves fail closed
-        logger.warning("Local Prompt Guard did not load (%s).", type(exc).__name__)
+        logger.warning(
+            "Local Prompt Guard did not load (%s), so uploads and questions will be "
+            "refused. Accept the licence at https://huggingface.co/%s and set HF_TOKEN.",
+            type(exc).__name__,
+            settings.prompt_guard_local_model,
+        )
 
 
 def _token_counts(response: object) -> tuple[int, int]:

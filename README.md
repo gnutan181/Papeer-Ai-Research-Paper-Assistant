@@ -97,7 +97,7 @@ question, document text or keys (NeMo's own text-bearing INFO logs are muted).
 | `GUARDRAIL_TIMEOUT_SECONDS` | `10` | Per-call timeout for the guardrail models |
 | `PROMPT_GUARD_MODEL` | `meta-llama/llama-prompt-guard-2-86m` | Injection / jailbreak classifier |
 | `SAFETY_GUARD_MODEL` | `openai/gpt-oss-safeguard-20b` | Content-safety classifier |
-| `PROMPT_GUARD_BACKEND` | `groq` | `local` runs Prompt Guard 2 in-process with transformers instead of on Groq: no request limit, loaded once at API start-up, about 50 ms a check on a CPU, and all sources of a question scored in one batch (needs `HF_TOKEN` and Meta's licence accepted on Hugging Face). With `groq`, checks wait for `PROMPT_GUARD_RPM`, so a web answer can spend most of its time in the scan. Time it with `uv run python scripts/bench_prompt_guard.py` |
+| `PROMPT_GUARD_BACKEND` | `groq` | `local` runs Prompt Guard 2 in-process with transformers instead of on Groq: no request limit, loaded once when the API and the worker start, about 50 ms a check on a CPU, and all sources of a question scored in one batch (needs `HF_TOKEN` and Meta's licence accepted on Hugging Face). With `groq`, checks wait for `PROMPT_GUARD_RPM`, so a web answer can spend most of its time in the scan and a 15-page paper takes about 4 minutes to become ready. Time it with `uv run python scripts/bench_prompt_guard.py` |
 | `PROMPT_GUARD_LOCAL_MODEL` | `meta-llama/Llama-Prompt-Guard-2-86M` | Hugging Face model used by the local backend |
 | `PROMPT_GUARD_RPM` | `10` | Prompt Guard requests per minute this process sends to Groq; extra requests wait their turn instead of failing on 429. `0` turns the limit off |
 | `SAFETY_GUARD_RPM` | `0` | The same limit for the safety model (off by default) |
