@@ -48,6 +48,8 @@ VISUAL_VECTOR_DIMENSION = 768
 DOCUMENT_TTL = timedelta(hours=24)
 
 logger = logging.getLogger(__name__)
+# The client and collection already checked, so a page batch skips three round trips.
+_collection_ready: tuple[QdrantClient, str] | None = None
 
 
 def point_id(session_id: str, element_id: str) -> str:
@@ -85,7 +87,11 @@ class MultimodalStore:
     def ensure_collection(
         self, text_dim: int | None = None, visual_dim: int | None = None
     ) -> None:
+        global _collection_ready
         name = self.settings.multimodal_collection
+        ready = _collection_ready
+        if ready is not None and ready[0] is self.client and ready[1] == name:
+            return
         if not self.client.collection_exists(name):
             self.client.create_collection(
                 collection_name=name,
@@ -102,6 +108,7 @@ class MultimodalStore:
             for field in ("session_id", "document_id", "element_id", "parent_id"):
                 self.client.create_payload_index(name, field, PayloadSchemaType.KEYWORD)
         self._ensure_retention_indexes()
+        _collection_ready = (self.client, name)
 
     def _ensure_retention_indexes(self) -> None:
         """Indexes used by expiry and asset cleanup; also added to older collections."""

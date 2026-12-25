@@ -695,14 +695,14 @@ def test_a_stopping_worker_hands_its_job_over(system, user, monkeypatch):
 
 def test_progress_is_visible_while_running(system, user, monkeypatch):
     seen = []
-    original = JobRun.progress
+    original = JobRun.report
 
-    def progress(self, done, total):
-        original(self, done, total)
+    def report(self, parts, done, total):
+        original(self, parts, done, total)
         job = system.job(self.job)
         seen.append((job.stage, job.progress_done, job.progress_total))
 
-    monkeypatch.setattr(JobRun, "progress", progress)
+    monkeypatch.setattr(JobRun, "report", report)
     job = system.submit(user, LONG)
     system.settle()
     assert system.job(job).chunk_count

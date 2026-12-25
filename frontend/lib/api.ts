@@ -144,6 +144,15 @@ export function describeParts(parts: Parts): string {
   return said.join(" · ");
 }
 
+/** Questions can use all of the document's text; tables and figures may follow. */
+export function isTextReady(doc: Document): boolean {
+  const parts = doc.job.parts;
+  return (
+    doc.searchable_version === doc.version &&
+    !!parts && parts.pages > 0 && parts.text_ready >= parts.pages
+  );
+}
+
 /** What one page still waits for, or null when it is complete. */
 export function pageWaiting(kinds: string[] | undefined): string | null {
   if (!kinds?.length) return null;

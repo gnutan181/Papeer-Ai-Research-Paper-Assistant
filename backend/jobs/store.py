@@ -140,23 +140,29 @@ def backoff(attempt: int, base: float, maximum: float) -> float:
 class JobStore:
     def __init__(self, sessions: sessionmaker[Session], settings: ServerSettings) -> None:
         self._sessions, self._settings = sessions, settings
+        # For reads, and for writes of one statement: without BEGIN and COMMIT
+        # they take one round trip instead of three.
+        self._single = sessionmaker(
+            sessions.kw["bind"].execution_options(isolation_level="AUTOCOMMIT"),
+            expire_on_commit=False,
+        )
 
     # ── Submitting ────────────────────────────────────────────────────────────
 
     def find_request(self, user_id: uuid.UUID, request: RequestKey) -> Item | None:
         """The result of an earlier request with the same Idempotency-Key."""
-        with self._sessions() as db:
+        with self._single() as db:
             return self._find_request(db, user_id, request)
 
     def find_source(
         self, user_id: uuid.UUID, fingerprint: str, document_id: uuid.UUID | None = None
     ) -> Item | None:
-        with self._sessions() as db:
+        with self._single() as db:
             return self._find_source(db, user_id, fingerprint, document_id)
 
     def record_file(self, key: str, user_id: uuid.UUID) -> None:
         """Call before storing a file: until submit() commits, it is an orphan."""
-        with self._sessions.begin() as db:
+        with self._single.begin() as db:
             db.add(StoredFile(key=key, user_id=user_id))
 
     def submit(
@@ -245,12 +251,12 @@ class JobStore:
     # ── Reading ───────────────────────────────────────────────────────────────
 
     def list(self, user_id: uuid.UUID) -> list[Item]:
-        with self._sessions() as db:
+        with self._single() as db:
             rows = db.execute(self._items(user_id).order_by(Document.created_at.desc()))
             return [Item(*row) for row in rows]
 
     def get_document(self, user_id: uuid.UUID, document_id: uuid.UUID) -> Item:
-        with self._sessions() as db:
+        with self._single() as db:
             row = db.execute(self._items(user_id).where(Document.id == document_id)).first()
             if row is None:
                 raise NotFoundError("Document not found.")
@@ -259,7 +265,7 @@ class JobStore:
     def get_version(self, user_id: uuid.UUID, document_id: uuid.UUID, version: int) -> Item:
         """One version of a user's document, with the job that processed it.
         For an answer's source, which names the version that was searched."""
-        with self._sessions() as db:
+        with self._single() as db:
             row = db.execute(
                 select(Document, Job)
                 .join(Job, Job.document_id == Document.id)
@@ -276,14 +282,14 @@ class JobStore:
 
     def get_job(self, user_id: uuid.UUID | None, job_id: uuid.UUID) -> Job:
         """``user_id=None`` is for administrators only."""
-        with self._sessions() as db:
+        with self._single() as db:
             return self._job(db, user_id, job_id)
 
     def searchable(self, user_id: uuid.UUID) -> dict[str, str]:
         """{Qdrant document id: title} of complete, current documents."""
         from backend.db import index_id
 
-        with self._sessions() as db:
+        with self._single() as db:
             rows = db.execute(
                 select(Document.id, Document.active_version, Document.title)
                 .where(
@@ -296,7 +302,7 @@ class JobStore:
             return {index_id(row.id, row.active_version): row.title for row in rows}
 
     def dead_letters(self, limit: int = 100) -> list[Job]:
-        with self._sessions() as db:
+        with self._single() as db:
             return [
                 *db.scalars(
                     select(Job)
@@ -307,14 +313,14 @@ class JobStore:
             ]
 
     def events(self, job_id: uuid.UUID) -> list[JobEvent]:
-        with self._sessions() as db:
+        with self._single() as db:
             return [
                 *db.scalars(select(JobEvent).where(JobEvent.job_id == job_id).order_by(JobEvent.id))
             ]
 
     def ping(self) -> None:
         """Raises when the database is unreachable or its tables are missing."""
-        with self._sessions() as db:
+        with self._single() as db:
             db.execute(select(Job.id).limit(1))
 
     # ── User actions ──────────────────────────────────────────────────────────
@@ -441,7 +447,7 @@ class JobStore:
 
     def heartbeat(self, job: Job, **progress: object) -> bool:
         """Renew the lease; False when this run no longer owns the job."""
-        with self._sessions.begin() as db:
+        with self._single.begin() as db:
             result = db.execute(
                 update(Job)
                 .where(*_owned(job))
@@ -452,7 +458,7 @@ class JobStore:
             return result.rowcount == 1
 
     def record_stage(self, job: Job, stage: Stage, seconds: float) -> None:
-        with self._sessions.begin() as db:
+        with self._single.begin() as db:
             self._event(
                 db, job, "worker", "stage", stage=stage, duration_ms=round(seconds * 1000)
             )
@@ -608,7 +614,7 @@ class JobStore:
 
     def to_clean(self, job_id: uuid.UUID) -> tuple[Job, bool] | None:
         """A finished job whose leftovers may go, and whether its vectors may."""
-        with self._sessions() as db:
+        with self._single() as db:
             row = db.execute(
                 select(Job, Document)
                 .join(Document, Document.id == Job.document_id)
@@ -620,7 +626,7 @@ class JobStore:
             return job, document.active_version != job.document_version
 
     def is_superseded(self, job: Job) -> bool:
-        with self._sessions() as db:
+        with self._single() as db:
             latest = db.scalar(
                 select(Document.latest_version).where(Document.id == job.document_id)
             )
@@ -635,7 +641,7 @@ class JobStore:
             )
 
     def to_erase(self, document_id: uuid.UUID) -> tuple[Document, list[Job]] | None:
-        with self._sessions() as db:
+        with self._single() as db:
             document = db.scalar(
                 select(Document).where(
                     Document.id == document_id, Document.deleted_at.is_not(None)
@@ -766,7 +772,7 @@ class JobStore:
 
     def seconds_until_work(self) -> float | None:
         """When the dispatcher must look again; None when everything is done."""
-        with self._sessions() as db:
+        with self._single() as db:
             wait = func.extract("epoch", func.min(Outbox.available_at) - func.now())
             due = db.scalar(select(wait).where(Outbox.published_at.is_(None)))
             unfinished = db.scalar(select(exists().where(Job.status.in_(ACTIVE))))
@@ -893,7 +899,7 @@ class JobStore:
 
     def orphan_files(self, limit: int = 100) -> list[str]:
         """Files whose request died before its document was committed."""
-        with self._sessions() as db:
+        with self._single() as db:
             return [
                 *db.scalars(
                     select(StoredFile.key).where(*_ORPHANED).limit(limit)

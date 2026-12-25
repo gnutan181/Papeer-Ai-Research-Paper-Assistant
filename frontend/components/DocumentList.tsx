@@ -3,7 +3,7 @@
 // The user's documents, with the state of each background job.
 
 import { useState } from "react";
-import { api, canRetry, describeParts, isBusy, type Document, type Job, type Stage } from "@/lib/api";
+import { api, canRetry, describeParts, isBusy, isTextReady, type Document, type Job, type Stage } from "@/lib/api";
 import { FileIcon } from "./Icons";
 import { Notices } from "./Notices";
 
@@ -69,7 +69,9 @@ export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
   return (
     <>
       <ul className="doc-list">
-        {documents.map((doc) => (
+        {documents.map((doc) => {
+          const answerable = isBusy(doc) && isTextReady(doc);
+          return (
           <li key={doc.document_id} className="doc-item">
             <div className="doc-row">
               <span className="doc-icon" aria-hidden>
@@ -78,8 +80,10 @@ export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
               <span className="doc-title" title={doc.title}>
                 {doc.title}
               </span>
-              <span className={`status status-${doc.job.status.toLowerCase()}`}>
-                {label(doc.job)}
+              <span
+                className={`status status-${answerable ? "completed" : doc.job.status.toLowerCase()}`}
+              >
+                {answerable ? "Ready" : label(doc.job)}
               </span>
             </div>
             {doc.job.error_message && <p className="caption">{doc.job.error_message}</p>}
@@ -91,8 +95,9 @@ export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
             )}
             {isBusy(doc) && doc.searchable_version === doc.version && (
               <p className="caption">
-                You can ask about it now. Answers use the pages saved so far; the rest is
-                still being added.
+                {answerable
+                  ? "You can ask about it now. Tables and figures are still being added."
+                  : "You can ask about it now. Answers use the pages saved so far; the rest is still being added."}
               </p>
             )}
             {doc.warnings.map((warning) => (
@@ -155,7 +160,8 @@ export function DocumentList({ documents, onChanged, onViewChunks }: Props) {
               </button>
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
       {error && <Notices items={[{ level: "error", text: error }]} />}
     </>

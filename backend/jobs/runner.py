@@ -79,13 +79,12 @@ class JobRun:
         """Questions may search what is stored so far (of a first version)."""
         self._check(self._store.open_early(self.job))
 
-    def report(self, parts: dict) -> None:
+    def report(self, parts: dict, done: int, total: int) -> None:
         """What is ready, and what each page still waits for."""
-        self._check(self._store.heartbeat(self.job, parts=parts))
-
-    def progress(self, done: int, total: int) -> None:
         self._check(
-            self._store.heartbeat(self.job, progress_done=done, progress_total=total)
+            self._store.heartbeat(
+                self.job, parts=parts, progress_done=done, progress_total=total
+            )
         )
 
     def _check(self, owned: bool) -> None:

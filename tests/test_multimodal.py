@@ -103,3 +103,29 @@ def test_citation_presentation_helpers():
         f"Supported [{label}] but not [made up, p. 4].", [item]
     )
     assert "made up" not in cleaned and citations == [label]
+
+
+def test_a_figure_reply_in_another_shape_is_still_read():
+    from backend.vision.schemas import FigureAnalysis
+
+    reply = FigureAnalysis.model_validate_json(
+        '{"asset_type": "Attention heatmap", "summary": "Weights.", "axes": {"x": "words"},'
+        ' "visible_text": "Law", "legend_items": [{"color": "red", "meaning": "head 1"}],'
+        ' "visible_values": [1, 0.5], "trends": null, "conclusion": null}'
+    )
+    assert reply.asset_type == "other"
+    assert reply.axes == ["x: words"]
+    assert reply.visible_text == ["Law"]
+    assert reply.legend_items == ["color: red; meaning: head 1"]
+    assert reply.visible_values == ["1", "0.5"]
+    assert (reply.trends, reply.conclusion) == ([], "")
+    assert FigureAnalysis.model_validate({"asset_type": "Chart", "summary": "s"}).asset_type == "chart"
+
+
+def test_a_figure_reply_without_a_summary_is_refused():
+    from pydantic import ValidationError
+
+    from backend.vision.schemas import FigureAnalysis
+
+    with pytest.raises(ValidationError):
+        FigureAnalysis.model_validate({"asset_type": "chart"})

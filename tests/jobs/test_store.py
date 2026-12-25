@@ -317,3 +317,48 @@ def test_a_job_cannot_belong_to_someone_elses_document(system, user):
             text("UPDATE ingestion_jobs SET user_id = gen_random_uuid() WHERE id = :id"),
             {"id": item.job.id},
         )
+
+
+def test_an_idle_connection_is_checked_and_replaced(sessions, monkeypatch):
+    from backend import db as database
+
+    engine = database.make_engine(
+        sessions.kw["bind"].url.render_as_string(hide_password=False)
+    )
+    pings = []
+    ping = engine.dialect.do_ping
+    monkeypatch.setattr(engine.dialect, "do_ping", lambda c: pings.append(1) or ping(c))
+    try:
+        with engine.connect() as connection:
+            first = connection.scalar(text("SELECT pg_backend_pid()"))
+        with engine.connect() as connection:  # just used: no extra round trip
+            assert connection.scalar(text("SELECT pg_backend_pid()")) == first
+        assert pings == []
+
+        with sessions() as other:  # the server hangs up while the connection is idle
+            other.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": first})
+        monkeypatch.setattr(database, "CHECK_IDLE_SECONDS", 0)
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT pg_backend_pid()")) != first
+        assert pings == [1]
+    finally:
+        engine.dispose()
+
+
+def test_a_heartbeat_takes_one_round_trip(system, user):
+    from sqlalchemy import event
+
+    job = _url(system.store, user)[0].job
+    run = _claim(system, job)
+    engine, statements = system.sessions.kw["bind"], []
+
+    def note(connection, *_):
+        isolation = connection.get_execution_options().get("isolation_level")
+        statements.append(isolation)
+
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        assert system.store.heartbeat(run)
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    assert statements == ["AUTOCOMMIT"]  # one statement, no BEGIN or COMMIT
