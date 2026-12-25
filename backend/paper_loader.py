@@ -98,6 +98,16 @@ def set_document_title(docs: list[Document], title: str) -> list[Document]:
     return docs
 
 
+def split_pages(pages: dict[int, str], title: str) -> list[Document]:
+    """Chunks of pages read by OCR, given as {page number: Markdown}."""
+    docs = [
+        Document(page_content=text, metadata={"page": number - 1})
+        for number, text in sorted(pages.items())
+        if text.strip()
+    ]
+    return _contextual_chunks(docs, title, _md_splitter)
+
+
 def load_pdf(file_path: str) -> list[Document]:
     docs = PyMuPDFLoader(file_path).load()
     return _contextual_chunks(docs, Path(file_path).stem)

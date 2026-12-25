@@ -26,11 +26,12 @@ flowchart LR
   API -- "2 one transaction: document, job, outbox" --> DB[(PostgreSQL)]
   D[Dispatcher] -- "reads outbox, recovers jobs" --> DB
   D -- publishes --> R[(Redis)]
-  R -- cpu queue --> P["prepare: download, parse, chunk, embed"]
-  R -- io queue --> I["publish: scan, index, finalize"]
-  P -- checkpoints --> F
-  I --> Q[(Qdrant)]
-  P & I -- "lease, progress, result" --> DB
+  R -- cpu queue --> P["prepare: read text pages, publish them in batches of 8"]
+  R -- ocr queue --> O["ocr: Docling on image pages, published in batches of 8"]
+  R -- io queue --> I["publish: count the stored chunks, complete"]
+  P & O -- checkpoints --> F
+  P & O -- "embed while scanning, then store" --> Q[(Qdrant)]
+  P & O & I -- "lease, progress, result" --> DB
 ```
 
 **PostgreSQL is the only source of truth.** A Celery message says "look at job
@@ -42,7 +43,7 @@ X, phase Y". It may be lost, late or repeated.
 | Duplicate messages | One conditional `UPDATE` moves `QUEUED` to `PROCESSING`; only one caller succeeds |
 | Stale workers | Each run gets a `lease_token`. Every write, and the final commit, requires that token, an unexpired lease, the latest version and a live document |
 | Duplicate chunks | Point ids are UUID5 of user, document version and chunk number; upserts overwrite |
-| Partly indexed documents | Questions search only `documents.active_version`, which is set in the final transaction after the stored points are counted |
+| Partly indexed documents | Questions search only `documents.active_version`. A first version becomes active once its first page batch is stored, so questions can start while later pages are processed; if its job then fails or is cancelled, it stops being active. A new version of a document becomes active only in the final transaction, after the stored points are counted, so the old version answers until then |
 | Duplicate requests | `Idempotency-Key` header, plus a unique index on user and content hash |
 | Wasted work | Chunks, embeddings and scan verdicts are saved as versioned artifacts and reused |
 | One user taking all workers | The dispatcher keeps at most `MAX_RUNNING_JOBS_PER_USER` of a user's jobs in Redis |
@@ -97,9 +98,16 @@ no countable units, such as PDF parsing. No overall percentage is invented.
 - **Dispatcher process instead of Celery beat.** Recovery must not wait behind
   the jobs it recovers. It costs one small extra process. Several may run; a
   database lock lets one work at a time.
-- **Two phases, not six tasks.** Splitting CPU work from provider work gives
-  each its own concurrency. More tasks would add queue hops and states without
-  separating anything else.
+- **Three phases, not six tasks.** `prepare` reads the pages that have text
+  and publishes them; `ocr` runs only for PDFs with image pages and has a
+  queue of its own, because Docling needs about half a minute a page and text
+  uploads must not wait behind it; `publish` checks and completes. More tasks
+  would add queue hops and states without separating anything else.
+- **Page batches.** Each phase publishes 8 pages at a time: their chunks are
+  embedded while the safety scan checks those pages, then both are stored.
+  The checkpoint `indexed.json` records the stored pages, so a retry starts
+  at the next batch. The scan runs in-process (`PROMPT_GUARD_BACKEND=local`,
+  the default), so no request quota slows it.
 - **Wake-ups through Redis, not constant polling.** With nothing to do, the
   dispatcher leaves PostgreSQL alone for `DISPATCH_IDLE_SECONDS`, so Neon can
   suspend and cost nothing. If a wake-up is lost, a new job can wait that long.

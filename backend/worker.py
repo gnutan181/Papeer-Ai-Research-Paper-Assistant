@@ -1,6 +1,10 @@
 """Celery application: receives messages from Redis and runs jobs.
 
-    celery -A backend.worker worker -Q cpu,io     (add --pool=solo on Windows)
+    celery -A backend.worker worker -Q cpu,io -n main@%h   (add --pool=solo on Windows)
+    celery -A backend.worker worker -Q ocr -n ocr@%h       PDFs with image pages
+
+Keep the ocr queue on a worker of its own: Docling needs about half a minute
+a page, and text uploads should not wait behind it.
 
 Messages are sent by backend/dispatcher.py and only name a job. They may be
 lost, late or repeated; backend/jobs/store.py decides what is still to do.
@@ -126,11 +130,14 @@ def erase(document_id: str, correlation_id: str) -> None:
         logger.info("Document erased")
 
 
+QUEUES = {Phase.PREPARE: "cpu", Phase.OCR: "ocr", Phase.PUBLISH: "io"}
+
+
 def publish(message: Message) -> None:
     """Send one outbox message. Raises when Redis does not take it."""
     if message.kind is OutboxKind.INGEST:
         task, arguments = run, [str(message.job_id), message.phase, message.correlation_id]
-        queue = "cpu" if message.phase == Phase.PREPARE else "io"
+        queue = QUEUES[Phase(message.phase)]
     elif message.kind is OutboxKind.CLEAN_VERSION:
         task, arguments, queue = clean, [str(message.job_id), message.correlation_id], "io"
     else:

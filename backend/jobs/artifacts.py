@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import zipfile
+from dataclasses import dataclass, field
 
 import numpy as np
 from langchain_core.documents import Document
@@ -20,8 +21,8 @@ from backend.ingestion.asset_store import AssetStore, is_missing
 from backend.ingestion.element_schema import DocumentElement
 
 logger = logging.getLogger(__name__)
-FORMAT = "v1"
-NAMES = ("content.json", "vectors.npz", "scan.json")
+FORMAT = "v2"
+NAMES = ("content.json", "vectors.npz", "scan.json", "indexed.json")
 # What indexing and the safety scan read from a chunk.
 METADATA = (
     "title", "page_number", "page", "parent_id", "parent_content",
@@ -46,7 +47,9 @@ class Artifacts:
         warnings: list[str],
         title: str | None,
         source_type: str,
+        ocr_pages: list[int] | None = None,
     ) -> None:
+        """``ocr_pages``: pages without a text layer that OCR has yet to read."""
         self._save_json(
             "content.json",
             {
@@ -63,6 +66,7 @@ class Artifacts:
                 "warnings": warnings,
                 "title": title,
                 "source_type": source_type,
+                "ocr_pages": ocr_pages or [],
             },
         )
 
@@ -72,34 +76,53 @@ class Artifacts:
 
     # ── Embeddings ────────────────────────────────────────────────────────────
 
-    def save_vectors(
-        self,
-        chunks: list[list[float]],
-        elements: tuple[dict[str, list[float]], dict[str, list[float]]],
-    ) -> None:
-        text, visual = elements
+    def save_vectors(self, vectors: Vectors) -> None:
+        """Every embedding made so far: chunks by chunk_index, elements by id."""
+        text, visual = vectors.elements
         buffer = io.BytesIO()
         np.savez(
             buffer,
             fingerprint=np.array(self._fingerprint),
-            chunks=np.array(chunks, dtype=np.float32),
+            **{f"chunk:{key}": np.array(value, np.float32) for key, value in vectors.chunks.items()},
             **{f"text:{key}": np.array(value, np.float32) for key, value in text.items()},
             **{f"visual:{key}": np.array(value, np.float32) for key, value in visual.items()},
         )
         self._store.put(buffer.getvalue(), self._prefix + "vectors.npz", "application/zip")
 
-    def load_vectors(self, expected_chunks: int) -> Vectors | None:
+    def load_vectors(self) -> Vectors:
+        """What was embedded before; empty when nothing was, or it is unreadable."""
         if (data := self._read("vectors.npz")) is None:
-            return None
+            return Vectors()
         try:
             with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
                 if str(arrays["fingerprint"]) != self._fingerprint:
-                    return None
-                vectors = Vectors({name: arrays[name] for name in arrays.files})
+                    return Vectors()
+                return Vectors.of({name: arrays[name] for name in arrays.files})
         except (ValueError, KeyError, OSError, zipfile.BadZipFile):
             logger.warning("Unreadable embeddings checkpoint; embedding again")
-            return None
-        return vectors if len(vectors.chunks) == expected_chunks else None
+            return Vectors()
+
+    # ── Pages already in the index ────────────────────────────────────────────
+
+    def save_indexed(self, indexed: Indexed) -> None:
+        self._save_json(
+            "indexed.json",
+            {
+                "pages": sorted(indexed.pages),
+                "chunks": indexed.chunks,
+                "elements": indexed.elements,
+                "warnings": indexed.warnings,
+            },
+        )
+
+    def load_indexed(self) -> Indexed:
+        data = self._load_json("indexed.json") or {}
+        return Indexed(
+            set(data.get("pages", [])),
+            data.get("chunks", 0),
+            data.get("elements", 0),
+            data.get("warnings", []),
+        )
 
     # ── Safety scan verdicts, by page ─────────────────────────────────────────
 
@@ -149,16 +172,35 @@ class Content:
         self.warnings: list[str] = data["warnings"]
         self.title: str | None = data["title"]
         self.source_type: str = data["source_type"]
+        self.ocr_pages: list[int] = data.get("ocr_pages", [])
 
 
+@dataclass
 class Vectors:
-    def __init__(self, arrays: dict[str, np.ndarray]) -> None:
-        self.chunks: np.ndarray = arrays["chunks"]
-        self.elements = tuple(
-            {
+    chunks: dict[int, list[float]] = field(default_factory=dict)
+    elements: tuple[dict[str, list[float]], dict[str, list[float]]] = field(
+        default_factory=lambda: ({}, {})
+    )
+
+    @classmethod
+    def of(cls, arrays: dict[str, np.ndarray]) -> Vectors:
+        def named(kind: str) -> dict[str, list[float]]:
+            return {
                 name.removeprefix(kind): value.tolist()
                 for name, value in arrays.items()
                 if name.startswith(kind)
             }
-            for kind in ("text:", "visual:")
-        )
+
+        chunks = {int(key): value for key, value in named("chunk:").items()}
+        return cls(chunks, (named("text:"), named("visual:")))
+
+
+@dataclass
+class Indexed:
+    """Pages (or, for text without pages, parts) whose chunks and elements are
+    in Qdrant, and how many of each were stored."""
+
+    pages: set[int] = field(default_factory=set)
+    chunks: int = 0
+    elements: int = 0
+    warnings: list[str] = field(default_factory=list)  # for the finished job

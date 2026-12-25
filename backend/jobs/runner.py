@@ -70,6 +70,10 @@ class JobRun:
     def ensure_owned(self) -> None:
         self._check(self._store.heartbeat(self.job))
 
+    def open(self) -> None:
+        """Questions may search what is stored so far (of a first version)."""
+        self._check(self._store.open_early(self.job))
+
     def progress(self, done: int, total: int) -> None:
         self._check(
             self._store.heartbeat(self.job, progress_done=done, progress_total=total)
@@ -148,24 +152,32 @@ class Runner:
             failure = Failure(DEADLINE, "Processing took too long in total.", run.current_stage)
             self._store.dead_letter(job, failure)
             return
-        if phase is Phase.PUBLISH and (wait := providers.paused_for("groq", "qdrant")):
+        # Every phase now stores page batches, so each one needs these services.
+        if wait := providers.paused_for("groq", "qdrant"):
             # Someone already found this provider to be down. Do not pile on.
+            delay = wait + random.uniform(1, 15)
+            if job.deadline_at and datetime.now(UTC).timestamp() + delay > (
+                job.deadline_at.timestamp()
+            ):
+                failure = Failure(DEADLINE, "Processing took too long in total.", run.current_stage)
+                self._store.dead_letter(job, failure)  # no point in waiting
+                return
             failure = Failure(
                 "provider_paused", "A service is busy. We will try again.", run.current_stage
             )
-            self._store.retry_later(job, wait + random.uniform(1, 15), failure, counts=False)
+            self._store.retry_later(job, delay, failure, counts=False)
             return
         logger.info("Phase started", extra={"phase": phase.value})
         started = time.perf_counter()
         try:
             with run:
                 settings = self._load_settings()
-                if phase is Phase.PREPARE:
-                    pipeline.prepare(run, settings)
-                    if not self._store.next_phase(job, Phase.PUBLISH):
-                        raise JobLostError
-                else:
+                if phase is Phase.PUBLISH:
                     pipeline.publish(run, settings, self._store.complete)
+                else:
+                    work = pipeline.prepare if phase is Phase.PREPARE else pipeline.recognise
+                    if not self._store.next_phase(job, work(run, settings)):
+                        raise JobLostError
         except JobLostError:
             # Cancelling, deleting and replacing already planned the cleanup.
             logger.info("Job was cancelled, replaced or taken over")
@@ -175,10 +187,8 @@ class Runner:
             )
             self._store.retry_later(job, 1, failure, counts=False)
             logger.info("Job released: the worker is stopping")
-        except pipeline.CheckpointMissingError:
-            failure = Failure(
-                "checkpoint_missing", "Some work has to be repeated.", run.current_stage
-            )
+        except pipeline.CheckpointMissingError as exc:
+            failure = Failure(exc.code, exc.message, run.current_stage)
             self._retry(job, run, failure, None, Phase.PREPARE)
         except Exception as exc:  # noqa: BLE001 - every outcome must be recorded
             self._handle(job, run, exc)

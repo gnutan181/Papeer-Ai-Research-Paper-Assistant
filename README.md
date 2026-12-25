@@ -204,8 +204,8 @@ flowchart LR
   API -- "document, job and outbox row" --> DB[(Neon PostgreSQL)]
   D[Dispatcher] --> DB
   D -- job id --> Q[(Redis)]
-  Q --> W[Celery worker]
-  W -- "parse, embed, scan, index" --> V[(Qdrant)]
+  Q --> W[Celery workers]
+  W -- "8 pages at a time: read, embed while scanning, store" --> V[(Qdrant)]
   W -- "progress and result" --> DB
 ```
 
@@ -227,7 +227,7 @@ uv run main.py
 
 Fill in `.env` before the last command; `.env.example` explains every value.
 `uv run main.py` starts Redis, updates the database tables, and runs the API,
-worker, dispatcher and web UI. Open http://localhost:3000. Ctrl+C stops all but
+the workers (`main`, and `ocr` for scanned pages), dispatcher and web UI. Open http://localhost:3000. Ctrl+C stops all but
 Redis (`docker compose stop redis`). Use `--api-port` and `--web-port` to
 change the ports.
 
@@ -242,7 +242,8 @@ To run the parts separately:
 docker compose up -d redis
 uv run alembic upgrade head
 uv run uvicorn backend.api:app --port 8000
-uv run celery -A backend.worker worker -Q cpu,io --pool=solo
+uv run celery -A backend.worker worker -Q cpu,io -n main@%h --pool=solo
+uv run celery -A backend.worker worker -Q ocr -n ocr@%h --pool=solo
 uv run python -m backend.dispatcher
 npm --prefix frontend run dev
 ```

@@ -52,8 +52,16 @@ def _search(scope):
     return {doc.metadata["document_id"] for doc in found}
 
 
-def test_reindexing_replaces_leftovers_of_a_crashed_attempt(store):
+def test_page_batches_add_up_and_a_fresh_start_removes_leftovers(store):
     assert _replace("d:1", "alpha one", "alpha two", "alpha three") == 3
+    later = _chunks("alpha four")
+    later[0].metadata["chunk_index"] = 3
+    vector_store.index_version(
+        later, [[0.1] * vector_store.EMBEDDING_DIM], "user", "d:1", "T", "pdf", lambda: None
+    )
+    assert vector_store.count_chunks("user", "d:1") == 4  # a second batch adds
+    # The pipeline clears a version before an attempt with no record of its batches.
+    vector_store.delete_document("user", "d:1")
     assert _replace("d:1", "alpha one") == 1
     assert _count(store) == 1
 

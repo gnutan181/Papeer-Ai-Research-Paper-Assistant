@@ -3,7 +3,8 @@
 #
 #   docker build -t papeer .
 #   docker run --env-file .env -p 8000:8000 papeer
-#   docker run --env-file .env papeer celery -A backend.worker worker -Q cpu,io --concurrency=1
+#   docker run --env-file .env papeer celery -A backend.worker worker -Q cpu,io -n main@%h --concurrency=1
+#   docker run --env-file .env papeer celery -A backend.worker worker -Q ocr -n ocr@%h --concurrency=1
 #   docker run --env-file .env papeer python -m backend.dispatcher
 #
 # docs/RUNBOOK.md has the deployment steps.

@@ -64,15 +64,110 @@ def test_a_document_goes_through_every_stage(system, user):
     assert system.store.searchable(user) == {}
     system.step()
     assert system.job(job).phase == Phase.PUBLISH
-    assert system.store.searchable(user) == {}  # not before everything is stored
     system.settle()
     done = _completed(system, job)
     assert done.chunk_count > 10 and done.attempt_count == 1
     assert list(system.store.searchable(user).values()) == ["paper"]
     stages = [e.stage for e in system.store.events(job.id) if e.action == "stage"]
-    assert stages == [stage.value for stage in Stage]
+    batch = [Stage.EMBEDDING, Stage.INDEXING]
+    reading = [Stage.DOWNLOADING, Stage.PARSING, Stage.CHUNKING]
+    assert stages == [*reading, *batch, *batch, Stage.FINALIZING]  # two page batches
+    assert system.actions(job).count("opened") == 1
     assert system.stored("artifacts") == []  # checkpoints are gone
     assert len(system.stored("uploads")) == 1
+
+
+def test_a_new_document_is_searchable_from_its_first_page_batch(system, user, monkeypatch):
+    job = system.submit(user, LONG)
+    seen = []
+    original = vector_store.index_version
+
+    def index(docs, *args, **kwargs):
+        seen.append((len(docs), [*system.store.searchable(user)]))
+        return original(docs, *args, **kwargs)
+
+    monkeypatch.setattr(vector_store, "index_version", index)
+    system.settle()
+    version = f"{job.document_id}:1"
+    assert seen[0][1] == [] and seen[1][1] == [version]  # open while batch two is stored
+    assert seen[0][0] == pipeline.PAGE_BATCH * pipeline.UNPAGED_CHUNKS
+    _completed(system, job)
+
+
+def test_a_failed_job_is_no_longer_searchable(system, user, monkeypatch):
+    original = vector_store.index_version
+    calls = []
+
+    def fail_later(docs, *args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("the second batch fails")
+        return original(docs, *args, **kwargs)
+
+    monkeypatch.setattr(vector_store, "index_version", fail_later)
+    job = system.submit(user, LONG)
+    system.settle(skipping=200)
+    assert system.job(job).status == Status.DEAD_LETTERED
+    assert system.store.searchable(user) == {}
+    assert system.document(job).active_version is None
+
+
+def test_image_pages_are_read_on_the_ocr_queue(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    for number in range(1, 13):
+        page = pdf.new_page()
+        if number not in (3, 10):  # pages 3 and 10 are "scans": no text layer
+            page.insert_text((72, 72), f"Text page {number}. " + "words " * 40)
+    read = []
+
+    def ocr(_path, pages, _directory):
+        read.append(pages)
+        return {page: f"Scanned page {page} " + "ink " * 30 for page in pages}
+
+    monkeypatch.setattr(pipeline, "ocr_pages", ocr)
+    job = system.submit(user, pdf.tobytes(), "mixed.pdf")
+    system.step()  # prepare: the ten text pages, searchable already
+    assert system.job(job).phase == Phase.OCR
+    assert [*system.store.searchable(user)] == [f"{job.document_id}:1"]
+    system.dispatch()
+    assert system.redis[0].phase == Phase.OCR  # sent to the ocr queue
+    system.settle()
+    done = _completed(system, job)
+    assert read == [[3, 10]]
+    chunks = vector_store.list_chunks(str(user), f"{job.document_id}:1")
+    assert [chunk["page"] for chunk in chunks] == sorted(chunk["page"] for chunk in chunks)
+    assert {3, 10} <= {chunk["page"] for chunk in chunks}
+    assert done.warnings == []
+
+
+def test_a_failed_ocr_keeps_the_text_pages(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page().insert_text((72, 72), "A page with text. " + "words " * 40)
+    pdf.new_page()  # a scan
+
+    def broken(*_args):
+        raise RuntimeError("Docling crashed")
+
+    monkeypatch.setattr(pipeline, "ocr_pages", broken)
+    job = system.submit(user, pdf.tobytes(), "half.pdf")
+    system.settle()
+    done = _completed(system, job)
+    assert done.warnings == ["Scanned pages 2 could not be read."]
+
+
+def test_a_fully_scanned_pdf_without_readable_text_fails(system, user, monkeypatch):
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page()
+    monkeypatch.setattr(pipeline, "ocr_pages", lambda _p, pages, _d: dict.fromkeys(pages, ""))
+    job = system.submit(user, pdf.tobytes(), "blank.pdf")
+    system.settle()
+    assert system.job(job).error_code == "no_text"
 
 
 def test_repeated_messages_change_nothing(system, user):
@@ -172,8 +267,7 @@ def test_lost_or_damaged_checkpoints_are_made_again(system, user):
 def test_retry_after_is_respected_and_shared(system, user, monkeypatch):
     _fails(monkeypatch, vector_store, "index_version", _http_error(429, {"retry-after": "400"}))
     first, second = system.submit(user, b"one"), system.submit(uuid.uuid4(), b"two")
-    for _ in range(3):  # both prepared, then the first is told to wait
-        system.step()
+    system.step()  # the first is told to wait while storing its pages
     waiting = system.job(first)
     assert (waiting.status, waiting.error_code) == (Status.RETRYING, "rate_limited")
     delay = (waiting.next_retry_at - waiting.heartbeat_at).total_seconds()
@@ -207,8 +301,9 @@ def test_endless_transient_errors_reach_the_dead_letter_list_and_can_be_replayed
     providers.get_redis().flushdb()
     system.store.retry(None, job.id, "admin:someone")
     system.settle(skipping=100)
-    _completed(system, job)
-    assert system.embeddings.embedded == embedded  # it resumed from its checkpoint
+    done = _completed(system, job)
+    assert embedded < done.chunk_count  # batch two was never reached
+    assert system.embeddings.embedded == done.chunk_count  # none embedded twice
 
 
 def test_the_total_deadline_ends_a_job(system, user, monkeypatch, limits):
@@ -291,7 +386,7 @@ def test_a_partly_stored_document_is_noticed(system, user, monkeypatch):
     for _ in range(2):
         system.step()
     assert system.job(job).error_code == "index_incomplete"
-    assert system.store.searchable(user) == {}
+    assert system.job(job).phase == Phase.PREPARE  # every page is stored again
     providers.get_redis().flushdb()
     system.settle(skipping=100)
     _completed(system, job)
@@ -361,7 +456,6 @@ def test_pages_are_scanned_once_even_when_the_scan_is_interrupted(
         monkeypatch.setattr(Artifacts, "save_scan", original)
 
     monkeypatch.setattr(Artifacts, "save_scan", then_fail)
-    system.step()
     system.step()
     waiting = system.job(job)
     assert (waiting.error_code, waiting.error_message) == (
@@ -594,9 +688,12 @@ def test_progress_is_visible_while_running(system, user, monkeypatch):
     monkeypatch.setattr(JobRun, "progress", progress)
     job = system.submit(user, LONG)
     system.settle()
-    total = system.job(job).chunk_count
-    assert (Stage.EMBEDDING, total, total) in seen and (Stage.INDEXING, total, total) in seen
-    assert all(done <= total for _, done, _ in seen)
+    assert system.job(job).chunk_count
+    total = seen[0][2]  # pages (here, parts of the text)
+    assert seen[0] == (Stage.EMBEDDING, 0, total) and seen[-1] == (Stage.INDEXING, total, total)
+    assert (Stage.INDEXING, pipeline.PAGE_BATCH, total) in seen  # after the first batch
+    done = [value for _, value, _ in seen]
+    assert done == sorted(done) and all(value <= total for value in done)
 
 
 def test_unknown_errors_stay_private(system, user, monkeypatch):
@@ -617,7 +714,6 @@ def test_jobs_errors_pass_through():
 def test_connection_resets_to_qdrant_check_ownership_again(system, user, monkeypatch):
     """The retry loop inside one batch must stop for a cancelled job, too."""
     job = system.submit(user)
-    system.step()
     monkeypatch.setattr(vector_store.time, "sleep", lambda _s: system.store.cancel(user, job.id))
     monkeypatch.setattr(vector_store, "_reset_client", lambda: None)
     calls = _fails(

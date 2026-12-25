@@ -120,7 +120,7 @@ def scan(monkeypatch):
     def start(chunks, elements):
         settings = SimpleNamespace(guardrails_enabled=True)
         safe, kept = pipeline._scan(run, settings, artifacts, chunks, elements)
-        return [c.page_content for c, _ in safe], {e.element_id: e for e in kept}
+        return [c.page_content for c in safe], {e.element_id: e for e in kept}
 
     return start, scanned
 

@@ -52,8 +52,9 @@ class Stage(enum.StrEnum):
 class Phase(enum.StrEnum):
     """Which queue runs the next part of a job."""
 
-    PREPARE = "prepare"  # CPU: download, parse, chunk, embed
-    PUBLISH = "publish"  # providers: scan, index, finalize
+    PREPARE = "prepare"  # CPU: download, read the text pages, publish them in batches
+    OCR = "ocr"  # Docling on the image pages, published in batches as they are read
+    PUBLISH = "publish"  # check that every page is stored, finalize
 
 
 class SourceType(enum.StrEnum):
@@ -132,7 +133,9 @@ class Document(Base):
     source_type: Mapped[str] = mapped_column(String(16))
     fingerprint: Mapped[str] = mapped_column(String(64))  # of the latest version
     latest_version: Mapped[int] = mapped_column(default=1)
-    active_version: Mapped[int | None]  # the only version questions may search
+    # The only version questions may search. A first version becomes active
+    # when its first page batch is stored, before its job has finished.
+    active_version: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     deleted_at: Mapped[datetime | None]
 
