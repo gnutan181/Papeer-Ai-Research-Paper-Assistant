@@ -14,8 +14,10 @@ Qdrant Cloud, Supabase and R2 stay where they are.
 
 Measured on 2 x86 cores: everything together used 5.9 GB at its peak, and a
 16-page test PDF with one scanned page was finished in 39 seconds. That run
-used local stand-ins for the database, Qdrant and Prompt Guard (a model of the
-same family), had no figures, and made no Groq calls, so real papers take longer.
+used local stand-ins for the database, Qdrant and Prompt Guard, had no figures,
+and made no Groq calls, so real papers take longer. The real Prompt Guard is
+stored at twice the size of the stand-in and is loaded by two services, so
+expect up to about 7 GB.
 
 Choose a server in the **US East**: Neon is in Ohio, and each upload makes many
 database calls.
